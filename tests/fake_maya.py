@@ -67,6 +67,11 @@ class Scene(object):
         self.symmetry, self.contexts = 0, set()
         self.undo_stack, self.open_chunk = [], None
         self.skins = {}
+        self.masks = {
+            "polymeshVertex": True,
+            "polymeshEdge": False,
+            "polymeshFace": False,
+        }
 
     # Lookup
 
@@ -419,8 +424,10 @@ class Commands(object):
     def selectMode(self, component=None, object=None):
         self.s.component_mode = bool(component)
 
-    def selectType(self, **k):
-        pass
+    def selectType(self, query=False, **masks):
+        if query:
+            return self.s.masks[next(iter(masks))]
+        self.s.masks.update(masks)
 
     def symmetricModelling(self, query=False, edit=False, symmetry=None):
         if query:

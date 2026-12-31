@@ -25,6 +25,7 @@ _CONTEXTS = {
     POINTS: "handRiggerPointsCtx",
 }
 _SELECT = "selectSuperContext"
+_MASKS = ("polymeshVertex", "polymeshEdge", "polymeshFace")
 
 
 class ViewportTools(object):
@@ -32,6 +33,7 @@ class ViewportTools(object):
         self._known_curves = set()
         self._in_use = False
         self._symmetry = 0
+        self._masks = {}
 
     def activate(self, kind, mesh, mesh_size):
         self._enter()
@@ -76,6 +78,7 @@ class ViewportTools(object):
         if cmds.currentCtx() in _CONTEXTS.values():
             cmds.setToolTo(_SELECT)
         cmds.makeLive(none=True)
+        cmds.selectType(**self._masks)
         cmds.selectMode(object=True)
         cmds.symmetricModelling(edit=True, symmetry=self._symmetry)
 
@@ -87,6 +90,9 @@ class ViewportTools(object):
         # and the joint would land halfway between the two hands.
         self._symmetry = cmds.symmetricModelling(query=True, symmetry=True)
         cmds.symmetricModelling(edit=True, symmetry=0)
+        self._masks = {
+            mask: bool(cmds.selectType(query=True, **{mask: True})) for mask in _MASKS
+        }
 
     def _activate_paint(self, mesh, mesh_size):
         context = _CONTEXTS[PAINT]
@@ -95,8 +101,7 @@ class ViewportTools(object):
             cmds.artSelectCtx(context, edit=True, radius=mesh_size * 0.015)
         cmds.makeLive(none=True)
         cmds.selectMode(component=True)
-        cmds.selectType(allComponents=False)
-        cmds.selectType(objectComponent=True, facet=True)
+        cmds.selectType(polymeshVertex=False, polymeshEdge=False, polymeshFace=True)
         cmds.select(clear=True)
         cmds.hilite(mesh, replace=True)
         cmds.setToolTo(context)

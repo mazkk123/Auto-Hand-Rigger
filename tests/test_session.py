@@ -224,9 +224,12 @@ def test_undoing_the_build_returns_to_options(hand):
 
 def test_settings_are_restored_when_the_panel_closes(hand):
     hand.scene.symmetry = 1
+    masks = dict(hand.scene.masks)
     session = hand.start()
+    assert hand.scene.masks["polymeshFace"] and not hand.scene.masks["polymeshVertex"]
     assert hand.scene.symmetry == 0 and hand.scene.component_mode
     session.pause()
+    assert hand.scene.masks == masks
     assert hand.scene.symmetry == 1 and not hand.scene.component_mode
     assert hand.scene.context == "selectSuperContext"
     assert session.view().action == "Resume painting"
