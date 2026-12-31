@@ -1,46 +1,74 @@
-# Auto-Hand-Rigger
+# Auto Hand Rigger
 
-A useful automatic hand rigger tool for maya artists who require a quick
-and non-destructive hand rig. This tool utilizes linear interpolation between specified
-joints. It provides artists with paintable finger-tip and palm selection areas to ensure
-accurate joint interpolation locations. Further to this, the tool incorporates curve 
-drawing capabilites whereby artists are expected to draw curves specifying joint chains 
-with automatic mesh binding.
+A guided, dockable tool for Maya that turns a hand mesh into a working rig. You
+mark where the hand's joints are by painting or drawing on the mesh, choose your
+options, and build. The original guides are kept, so you can adjust and rebuild.
 
-## Instructions on loading the tool
+![The three steps: setup, place guides, rig](images/panel_steps.png)
 
-- Extract the src, Videos and images folder directory path to a local file path location
-- Open the maya python editor.
-- Copy and paste the auto_hand_rigger.py file within the src folder into the python editor
-- This will prompt you with an empty field
-- Copy and paste the directory path pointing to the file path location in step 1 into
-  this empty field
-- This will load the main user interface containing the paint joint controls and options
+Requires Maya 2022 or later (PySide2 and PySide6 are both supported).
 
-## Instructions on using the tool
+## Install
 
-### Paint context instructions
+1. Download or clone this repository and put it somewhere permanent.
+2. Drag `drag_into_maya.py` into a Maya viewport.
 
-- To create the general hand rig you have toggle options outlining finger, knuckle
-  and palm locations
-- using the brush context paint each specified joint on your hand mesh, then tick the
-  relative toggle associated with the joint you just painted. For example, if you
-  paint finger 1, toggle the finger 1 checkbox.
-- Repeat this step for all the joints, then click the apply button to see the automatic
-  hand rig binded to the hand mesh.
-- specify the amount of in between joints between knuckle and finger-tip landmark locations
-  using the no. joints sliders and associated slider controls.
-  
-### Curve joint instructions
+The panel docks on the right and a button is added to the current shelf. To
+update, replace the folder and drag the file in again.
 
-- To activate the curve joint controls, select the CV/Curve joints buttons
-- This will pop-up with  separate brush context menu.
-- Within this menu you have further artistic control over joint locations
-- Joints will be created according to the stroke direction in which you paint
-  using these curve tools.
-  
-## Further improvements
-- Automatically weight painting hand joints binded to the hand mesh
-- creating automatic IK/FK controls for the main hand joints
-- ensuring that the tools works for hand meshes that are off-center and/or rotated
-  in a random axis.
+## Use
+
+The panel shows one step at a time. The blue button always does the next thing.
+
+1. **Setup.** Select the hand mesh, then check the side and the digits. Pick
+   *Custom* to type your own digit names, for example `inner, outer` for a claw.
+   List them from the thumb side outward. A name starting with `thumb` gets a
+   thumb hinge.
+2. **Place guides.** Start with the palm, then do each digit. The hand map shows
+   what is done and what is next. Click any dot to place it again.
+
+   | Method | What you do | Good for |
+   | --- | --- | --- |
+   | Paint | Paint faces at each knuckle and tip | Straight fingers |
+   | Draw | Drag one stroke along each digit, in either direction | Bent fingers, speed |
+   | Click | Click once per joint | Exact joint positions |
+
+   You can switch method at any point. The yellow guides are normal objects: move
+   them, undo them, or save the scene and carry on later.
+3. **Rig.** Choose the options and build. One undo removes the whole build.
+
+### Rig options
+
+- **Joints per digit**, 2 to 10, set for each digit.
+- **Center joints inside the mesh** moves joints from the skin to the middle of it.
+- **Metacarpal joints** add one joint in the palm for each finger.
+- **Animation controls** add FK controls. The palm control has `fist`, `spread`
+  and a curl slider for each digit.
+- **IK switch** adds an IK control and a 0-1 FK/IK blend to each digit with three
+  or more joints.
+- **Bind the mesh** skins it. If the mesh already has a skin, the new joints are
+  added to it with zero weight and your weights are left alone.
+- **Mirror** builds the other hand, reflected across world X = 0.
+- **Attach to wrist joint** makes the hand follow an existing arm.
+
+Rebuilding replaces the rig, including skin weights painted on it and animation on
+its controls.
+
+## Code
+
+| Path | Contents |
+| --- | --- |
+| `src/hand_rigger/core` | Joint placement and orientation. No Maya or Qt. |
+| `src/hand_rigger/scene` | Viewport tools, guides and the rig builder. |
+| `src/hand_rigger/session.py` | The workflow: steps, prompts and button states. |
+| `src/hand_rigger/ui` | The Qt panel and docking. |
+
+The tests run without Maya, against a small in-memory scene:
+
+    pip install pytest PySide6-Essentials maya-stubs
+    pytest tests
+
+They check the logic, and that every Maya command is called with flags that exist.
+They do not evaluate constraints, IK or skinning, so check those in Maya.
+
+The videos in `Videos` show version 1, which had a different interface.
