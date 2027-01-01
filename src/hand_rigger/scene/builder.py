@@ -1,123 +1,159 @@
-"""Creates, binds and removes rigs."""
+"""Creates, checks and removes rigs.
+
+A build makes two things:
+
+* the skeleton: root joint > shoulder > elbow > palm > digits. The root joint is
+  shared by every hand with the same rig name. If the user picks an existing
+  joint, the skeleton goes under that instead, so there is only ever one root;
+* one rig group per hand, holding controls and helpers, which drives it.
+"""
 
 from maya import cmds
 
 from ..core import plan as planning
 from ..core import vector as v
+from ..core.naming import make_name
 from ..core.spec import LEFT, RIGHT
 from ..errors import HandRiggerError
+from . import skin as skinning
 
 _MARK = "handRiggerRig"
+_SKELETON = "handRiggerSkeleton"
+_TOP = "handRiggerTopJoint"
 _UTILITIES = "handRiggerUtilities"
 _COLORS = {LEFT: 6, RIGHT: 13}  # blue, red
 _IK_COLOR = 18
-_CURL = 9.0  # degrees per joint for each unit of curl, so 10 is a full fist
-_THUMB_CURL = 4.5
+CURL = 9.0  # degrees per joint for each unit of curl, so 10 is a full fist
+THUMB_CURL = 4.5
 _SPREAD = 1.5  # degrees for each unit of spread
 
 
-def check_names(plans, replacing):
-    """Refuse to build over nodes that are not part of the rig being replaced."""
-    going = [cmds.ls(root, long=True)[0] for root in replacing]
-    for hand in plans:
-        for name in [hand.root] + [j.name + "_jnt" for j in hand.joints()]:
-            for node in cmds.ls(name, long=True) or []:
-                if not any(node == r or node.startswith(r + "|") for r in going):
-                    raise HandRiggerError(
-                        "{} already exists. Choose another name in Setup.".format(name)
-                    )
+def _long(node):
+    return cmds.ls(node, long=True)[0]
 
 
-def is_rig(node):
-    return cmds.objExists(node) and cmds.attributeQuery(_MARK, node=node, exists=True)
+def _has(node, attribute):
+    return exists(node) and cmds.attributeQuery(attribute, node=node, exists=True)
 
 
 def exists(node):
     return len(cmds.ls(node) or []) == 1
 
 
+def is_rig(node):
+    return _has(node, _MARK)
+
+
+def _top_joint(root):
+    found = cmds.listConnections(root + "." + _TOP, source=True) or []
+    return _long(found[0]) if found else None
+
+
+def _owned(roots):
+    """Long paths of the top nodes that belong to these rigs."""
+    return [p for r in roots if is_rig(r) for p in (_long(r), _top_joint(r)) if p]
+
+
 def inside(node, roots):
-    path = cmds.ls(node, long=True)[0]
-    return any(path.startswith(cmds.ls(r, long=True)[0] + "|") for r in roots)
+    """Whether a node is part of one of these rigs."""
+    path = _long(node)
+    return any(path == r or path.startswith(r + "|") for r in _owned(roots))
 
 
-def selected_transform(ignore):
-    """Shortest unique name of the selected transform or joint, if any."""
-    for node in cmds.ls(selection=True, type="transform") or []:
-        if cmds.ls(node, long=True)[0] != ignore:
-            return node
-    return None
+def selected_joint():
+    """Shortest unique name of the first selected joint, if any."""
+    joints = cmds.ls(selection=True, type="joint") or []
+    return joints[0] if joints else None
+
+
+def check_names(plans, anchors, replacing):
+    """Refuse to build over nodes that are not part of the rig being replaced."""
+    for hand, anchor in zip(plans, anchors):
+        names = [hand.name(j.part, "jnt") for j in hand.joints()]
+        if len(set(names)) != len(names):
+            raise HandRiggerError("Two joints would get the same name. Rename a digit.")
+        for name in [hand.root] + names:
+            for node in cmds.ls(name, long=True) or []:
+                if not inside(node, replacing):
+                    raise HandRiggerError(
+                        "{} already exists. Choose another name in Setup.".format(name)
+                    )
+        if anchor:
+            continue  # it brings its own root joint
+        group, root = _skeleton_names(hand)
+        for name in (group, root):
+            if cmds.objExists(name) and not _has(group, _SKELETON):
+                raise HandRiggerError(
+                    "{} already exists and is not part of a hand rig. Pick it as the "
+                    "parent joint, or choose another name in Setup.".format(name)
+                )
+
+
+def _skeleton_names(plan):
+    """The shared group and root joint. They have no side: both hands use them."""
+    return (
+        make_name(plan.template, "", plan.rig, "", "skeleton"),
+        make_name(plan.template, "", plan.rig, "root", "jnt"),
+    )
+
+
+def shared_root(plan):
+    """The rig's own root joint, created the first time it is needed."""
+    group, root = _skeleton_names(plan)
+    if not cmds.objExists(group):
+        cmds.createNode("transform", name=group, skipSelect=True)
+        cmds.addAttr(group, longName=_SKELETON, attributeType="bool", defaultValue=True)
+    if not cmds.objExists(root):
+        cmds.createNode("joint", name=root, parent=group, skipSelect=True)
+        cmds.setAttr(root + ".radius", plan.size * 0.05)
+    return root
 
 
 def remove_rig(root):
     """Delete one rig, detaching it cleanly from any skin first."""
-    ours = set(
-        cmds.listRelatives(root, allDescendents=True, type="joint", fullPath=True) or []
-    )
-    skins = set()
-    for joint in ours:
-        skins.update(
-            cmds.listConnections(joint + ".worldMatrix", type="skinCluster") or []
+    top = _top_joint(root)
+    doomed = [root]
+    if top:
+        below = cmds.listRelatives(
+            top, allDescendents=True, type="joint", fullPath=True
         )
-    for skin in skins:
-        influences = set(
-            cmds.ls(cmds.skinCluster(skin, query=True, influence=True), long=True)
-        )
-        if influences <= ours:
-            cmds.skinCluster(skin, edit=True, unbind=True)
-        else:
-            for joint in influences & ours:
-                cmds.skinCluster(skin, edit=True, removeInfluence=joint)
-    utilities = cmds.listConnections(root + "." + _UTILITIES, source=True) or []
-    cmds.delete([root] + utilities)
-
-
-def bind(mesh, joints):
-    """Skin the mesh. Returns True if it already had a skin that was extended."""
-    history = cmds.listHistory(mesh, pruneDagObjects=True) or []
-    # ls([]) would list the whole scene, so only ask when there is history.
-    skins = cmds.ls(history, type="skinCluster") if history else []
-    if skins:
-        # Existing weights are the user's work, so new joints start at zero.
-        for joint in joints:
-            cmds.skinCluster(skins[0], edit=True, addInfluence=joint, weight=0.0)
-        return True
-    cmds.skinCluster(
-        joints,
-        mesh,
-        toSelectedBones=True,
-        bindMethod=1,  # closest in hierarchy: fingers do not grab each other
-        maximumInfluences=4,
-        obeyMaxInfluences=True,
-        normalizeWeights=1,
+        skinning.detach(set([top] + (below or [])))
+        doomed.append(top)
+    parent = cmds.listRelatives(top, parent=True, fullPath=True) if top else None
+    cmds.delete(
+        doomed + (cmds.listConnections(root + "." + _UTILITIES, source=True) or [])
     )
-    return False
-
-
-def attach(root, target):
-    """Make a finished rig follow an existing joint, such as the arm's wrist."""
-    cmds.parentConstraint(target, root, maintainOffset=True)
+    # The last hand to go takes the shared root with it.
+    if parent and not cmds.listRelatives(parent[0], children=True):
+        group = cmds.listRelatives(parent[0], parent=True, fullPath=True)
+        if group and _has(group[0], _SKELETON):
+            cmds.delete(group[0])
 
 
 class HandBuilder(object):
-    """Builds one HandPlan. Everything ends up under a single root group."""
+    """Builds one HandPlan below ``parent``, an existing joint."""
 
-    def __init__(self, plan, controls=True, ik=False):
+    def __init__(self, plan, parent, controls=True):
         self.plan = plan
         self.controls = controls
-        self.ik = ik and controls
         self.bind_joints = []
+        self._parent = parent
         self._root = None
         self._utility_count = 0
 
     def build(self):
         plan = self.plan
-        root = self._group(plan.root)
+        self._root = root = self._group("", "rig")
         cmds.addAttr(root, longName=_MARK, attributeType="bool", defaultValue=True)
+        cmds.addAttr(root, longName=_TOP, attributeType="message")
         cmds.addAttr(root, longName=_UTILITIES, attributeType="message", multi=True)
-        self._root = root
-        skeleton = self._group(plan.prefix + "_joints", root)
-        palm = self._joint(plan.palm, skeleton)
+
+        arm, parent = [], self._parent
+        for joint in plan.arm:
+            parent = self._joint(joint, parent)
+            arm.append(parent)
+        palm = self._joint(plan.palm, parent)
+        cmds.connectAttr((arm + [palm])[0] + ".message", root + "." + _TOP)
         chains = []
         for digit in plan.digits:
             chain, parent = [], palm
@@ -126,32 +162,70 @@ class HandBuilder(object):
                 chain.append(parent)
             chains.append(chain)
         # Tips only mark the end of the last bone, so they take no skin weight.
-        self.bind_joints = [palm] + [j for chain in chains for j in chain[:-1]]
+        self.bind_joints = arm + [palm] + [j for chain in chains for j in chain[:-1]]
         if self.controls:
-            self._build_controls(root, palm, chains)
+            # Controls move with whatever the skeleton hangs from.
+            cmds.parentConstraint(self._parent, root, maintainOffset=True)
+            self._build_controls(arm, palm, chains)
+        self._check_hierarchy()
         return root
+
+    def joint_name(self, joint):
+        return self.plan.name(joint.part, "jnt")
+
+    def _check_hierarchy(self):
+        """Make sure Maya built exactly the joint tree that was planned."""
+        plan, expected = self.plan, {}
+        above = self._parent
+        for joint in plan.arm + [plan.palm]:
+            expected[self.joint_name(joint)] = above
+            above = self.joint_name(joint)
+        for digit in plan.digits:
+            parent = above
+            for joint in digit.joints:
+                expected[self.joint_name(joint)] = parent
+                parent = self.joint_name(joint)
+        for child, parent in expected.items():
+            actual = cmds.listRelatives(child, parent=True, fullPath=True)
+            if not actual or actual[0] != _long(parent):
+                raise HandRiggerError(
+                    "{} did not end up under {}.".format(child, parent)
+                )
 
     # Nodes
 
-    def _group(self, name, parent=None, matrix=None):
+    def _create(self, kind, part, suffix, parent=None):
+        """Every node is made here, so that none can end up off convention."""
+        name = self.plan.name(part, suffix)
         options = {"parent": parent} if parent else {}
-        node = cmds.createNode("transform", name=name, skipSelect=True, **options)
+        node = cmds.createNode(kind, name=name, skipSelect=True, **options)
+        return self._named(node, name)
+
+    @staticmethod
+    def _named(node, name):
+        # Maya quietly adds a number when a name is taken.
+        if node.split("|")[-1] != name:
+            raise HandRiggerError(
+                "{} already exists. Choose another name in Setup.".format(name)
+            )
+        return node
+
+    def _group(self, part, suffix, parent=None, matrix=None):
+        node = self._create("transform", part, suffix, parent)
         if matrix:
             cmds.xform(node, worldSpace=True, matrix=matrix)
         return node
 
-    def _utility(self, kind, name):
+    def _utility(self, kind, part, suffix):
         """A math node. These sit outside the root group, so the root lists them."""
-        node = cmds.createNode(kind, name=name, skipSelect=True)
+        node = self._create(kind, part, suffix)
         plug = "{}.{}[{}]".format(self._root, _UTILITIES, self._utility_count)
         cmds.connectAttr(node + ".message", plug)
         self._utility_count += 1
         return node
 
-    def _joint(self, joint, parent, suffix="_jnt"):
-        node = cmds.createNode(
-            "joint", name=joint.name + suffix, parent=parent, skipSelect=True
-        )
+    def _joint(self, joint, parent, suffix="jnt"):
+        node = self._create("joint", joint.part, suffix, parent)
         cmds.xform(node, worldSpace=True, matrix=joint.matrix)
         # Move the rotation into jointOrient so the joint rests at 0, 0, 0.
         cmds.makeIdentity(node, apply=True, rotate=True)
@@ -162,17 +236,18 @@ class HandBuilder(object):
                 cmds.connectAttr(scale, inverse)
         return node
 
-    def _control(self, joint, parent, color, suffix="_ctl"):
+    def _control(self, part, joint, parent, color, suffix="ctl", size=1.0):
         """A circle under two groups. The inner group takes curl and spread."""
-        offset = self._group(joint.name + suffix + "_offset", parent, joint.matrix)
-        pose = self._group(joint.name + suffix + "_pose", offset)
+        offset = self._group(part, suffix + "_offset", parent, joint.matrix)
+        pose = self._group(part, suffix + "_pose", offset)
+        name = self.plan.name(part, suffix)
         control = cmds.circle(
-            name=joint.name + suffix,
+            name=name,
             normal=(1, 0, 0),
-            radius=joint.radius,
+            radius=joint.radius * size,
             constructionHistory=False,
         )[0]
-        control = cmds.parent(control, pose, relative=True)[0]
+        control = self._named(cmds.parent(control, pose, relative=True)[0], name)
         cmds.setAttr(control + ".overrideEnabled", True)
         cmds.setAttr(control + ".overrideColor", color)
         self._lock(control, "sx", "sy", "sz", "v")
@@ -203,101 +278,165 @@ class HandBuilder(object):
 
     # Controls
 
-    def _build_controls(self, root, palm_joint, chains):
+    def _build_controls(self, arm, palm_joint, chains):
         plan = self.plan
         color = _COLORS.get(plan.side, 17)
-        group = self._group(plan.prefix + "_controls", root)
-        palm, _, _ = self._control(plan.palm, group, color)
-        cmds.parentConstraint(palm, palm_joint, maintainOffset=False)
+        group = self._group("", "controls", self._root)
+        above = self._build_arm(arm, palm_joint, group, color)
+        palm, _, _ = self._control("palm", plan.palm, above, color)
+        # Sliders on a control must drive nodes below it: driving a parent would
+        # make a cycle. So the wrist pose sits between the palm and the digits.
+        wrist = self._group("palm", "wrist_pose", palm)
+        self._connect_wrist(palm, wrist)
+        cmds.parentConstraint(wrist, palm_joint, maintainOffset=False)
+
         fist = self._slider(palm, "fist", -2, 10)
         spread = self._slider(palm, "spread", -10, 10)
         for digit, chain in zip(plan.digits, chains):
-            parent, fk = palm, []
+            parent, fk = wrist, []
             for joint in digit.joints[:-1]:
-                control, pose, offset = self._control(joint, parent, color)
+                control, pose, offset = self._control(joint.part, joint, parent, color)
                 self._lock(control, "tx", "ty", "tz")
                 fk.append((control, pose, offset))
                 parent = control
-            finger_fk = fk[len(digit.joints) - len(digit.finger) :]
-            self._connect_curl(digit, palm, fist, spread, finger_fk)
-            if self.ik and len(digit.finger) >= 3:
-                self._connect_ik(root, digit, chain, palm, fk)
+            skip = len(digit.joints) - len(digit.finger)
+            self._connect_curl(digit, palm, fist, spread, fk[skip:])
+            for (control, _, _), joint in zip(fk[:skip], chain):
+                cmds.orientConstraint(control, joint, maintainOffset=False)
+            if digit.ik:
+                above = fk[skip - 1][0] if skip else wrist
+                switch = self._slider(palm, digit.name + "IK", 0, 1)
+                self._connect_ik(
+                    digit.name, digit.finger, chain[skip:], fk[skip:], above, wrist, switch
+                )
             else:
-                for (control, _, _), joint in zip(fk, chain):
+                for (control, _, _), joint in zip(fk[skip:], chain[skip:]):
                     cmds.orientConstraint(control, joint, maintainOffset=False)
 
+    def _build_arm(self, arm, palm_joint, group, color):
+        """Arm controls. Returns the node that the palm control belongs under."""
+        plan = self.plan
+        if not arm:
+            return group
+        parent, fk = group, []
+        for joint in plan.arm:
+            fk.append(self._control(joint.part, joint, parent, color))
+            parent = fk[-1][0]
+            self._lock(parent, "tx", "ty", "tz")
+        if not plan.arm_ik:
+            for (control, _, _), joint in zip(fk, arm):
+                cmds.orientConstraint(control, joint, maintainOffset=False)
+            return fk[-1][0]
+
+        # The switch has a control of its own, above everything it affects.
+        settings, _, _ = self._control(
+            "arm", plan.arm[0], group, _IK_COLOR, "settings", size=1.5
+        )
+        self._lock(settings, "tx", "ty", "tz", "rx", "ry", "rz")
+        switch = self._slider(settings, "armIK", 0, 1)
+        target, inverse = self._connect_ik(
+            "arm", plan.arm + [plan.palm], arm + [palm_joint], fk, group, group, switch
+        )
+        # The palm stays on the end of the arm and turns with the elbow in FK or
+        # with the IK control in IK.
+        carried = self._group("palm", "follow", self._root, plan.palm.matrix)
+        cmds.parentConstraint(arm[-1], carried, maintainOffset=True)
+        space = self._group("palm", "space", group, plan.palm.matrix)
+        cmds.pointConstraint(carried, space, maintainOffset=False)
+        self._blend(carried, target, space, inverse, switch)
+        return space
+
+    def _connect_wrist(self, palm, wrist):
+        side = self._side_sign()
+        angle = self._utility("multiplyDivide", "palm", "wrist_angle")
+        # Positive bend closes toward the palm; positive side leans to the thumb.
+        for name, plug, axis, factor in (
+            ("wristBend", "Z", "Z", -1.0),
+            ("wristSide", "Y", "Y", side),
+            ("wristTwist", "X", "X", -side),
+        ):
+            slider = self._slider(palm, name, -90, 90)
+            cmds.connectAttr(slider, "{}.input1{}".format(angle, plug))
+            cmds.setAttr("{}.input2{}".format(angle, plug), factor)
+            cmds.connectAttr(
+                "{}.output{}".format(angle, plug), "{}.rotate{}".format(wrist, axis)
+            )
+
+    def _side_sign(self):
+        # The hinge axis is mirrored between hands, so sideways turns are too.
+        return 1.0 if self.plan.side == RIGHT else -1.0
+
     def _connect_curl(self, digit, palm, fist, spread, finger_fk):
-        name = "{}_{}".format(self.plan.prefix, digit.name)
         curl = self._slider(palm, digit.name + "Curl", -2, 10)
-        total = self._utility("plusMinusAverage", name + "_curl_sum")
+        total = self._utility("plusMinusAverage", digit.name, "curl_sum")
         cmds.connectAttr(fist, total + ".input1D[0]")
         cmds.connectAttr(curl, total + ".input1D[1]")
-        angle = self._utility("multiplyDivide", name + "_curl_angle")
+        angle = self._utility("multiplyDivide", digit.name, "curl_angle")
         cmds.connectAttr(total + ".output1D", angle + ".input1X")
-        cmds.setAttr(angle + ".input2X", -(_THUMB_CURL if digit.is_thumb else _CURL))
+        cmds.setAttr(angle + ".input2X", -(THUMB_CURL if digit.is_thumb else CURL))
         for _, pose, _ in finger_fk:
             cmds.connectAttr(angle + ".outputX", pose + ".rotateZ")
         if digit.spread:
-            # The hinge axis is mirrored between hands, so the sign is too.
-            sign = 1.0 if self.plan.side == RIGHT else -1.0
             cmds.connectAttr(spread, angle + ".input1Y")
-            cmds.setAttr(angle + ".input2Y", sign * digit.spread * _SPREAD)
+            cmds.setAttr(angle + ".input2Y", self._side_sign() * digit.spread * _SPREAD)
             cmds.connectAttr(angle + ".outputY", finger_fk[0][1] + ".rotateY")
 
-    def _connect_ik(self, root, digit, chain, palm, fk):
-        """Add an IK copy of the finger and a 0-1 switch on the palm control."""
-        plan, finger = self.plan, digit.finger
-        name = "{}_{}".format(plan.prefix, digit.name)
-        skip = len(digit.joints) - len(finger)
+    def _connect_ik(self, part, joints, chain, fk, above, space, switch):
+        """Add an IK copy of a chain and blend to it with ``switch``.
 
+        ``above`` carries the start of the chain and ``space`` carries the IK
+        control. Returns the IK control and the plug holding the FK weight.
+        """
         # The helper chain lives outside the skeleton so exports stay clean.
-        first_parent = chain[skip - 1] if skip else palm
-        helpers = self._group(name + "_ik_helpers", root)
+        helpers = self._group(part, "ik_helpers", self._root)
         cmds.setAttr(helpers + ".visibility", False)
-        cmds.parentConstraint(first_parent, helpers, maintainOffset=True)
+        cmds.parentConstraint(above, helpers, maintainOffset=True)
         ik_chain, parent = [], helpers
-        for joint in finger:
-            parent = self._joint(joint, parent, "_ik")
+        for joint in joints:
+            parent = self._joint(joint, parent, "ik")
             ik_chain.append(parent)
 
-        # A straight finger gives the solver no hint which way to bend.
+        # A straight chain gives the solver no hint which way to bend.
         for joint in ik_chain[1:-1]:
             cmds.setAttr(joint + ".rotateZ", -10)
             cmds.joint(joint, edit=True, setPreferredAngles=True)
             cmds.setAttr(joint + ".rotateZ", 0)
 
-        control, _, offset = self._control(finger[-1], palm, _IK_COLOR, "_ik_ctl")
+        control, _, offset = self._control(
+            part, joints[-1], space, _IK_COLOR, "ik_ctl", size=1.2
+        )
+        name = self.plan.name(part, "ikh")
         handle = cmds.ikHandle(
-            name=name + "_ikh",
+            name=name,
             startJoint=ik_chain[0],
             endEffector=ik_chain[-1],
             solver="ikRPsolver",
         )[0]
-        pole = cmds.spaceLocator(name=name + "_pole")[0]
-        pole = cmds.parent(pole, palm)[0]
-        cmds.setAttr(pole + ".visibility", False)
-        reach = v.polyline_length([j.position for j in finger])
-        cmds.xform(
-            pole, worldSpace=True, translation=planning.pole_position(finger, reach)
-        )
+        self._named(handle, name)
         handle = cmds.parent(handle, control)[0]
         cmds.setAttr(handle + ".visibility", False)
+
+        reach = v.polyline_length([j.position for j in joints])
+        matrix = v.matrix(
+            ((1, 0, 0), (0, 1, 0), (0, 0, 1)), planning.pole_position(joints, reach)
+        )
+        pole = self._group(part, "pole", space, matrix)
         cmds.poleVectorConstraint(pole, handle)
 
-        switch = self._slider(palm, digit.name + "IK", 0, 1)
-        inverse = self._utility("reverse", name + "_fk_weight")
-        cmds.connectAttr(switch, inverse + ".inputX")
-        for (fk_control, _, _), joint in zip(fk[:skip], chain):
-            cmds.orientConstraint(fk_control, joint, maintainOffset=False)
-        for (fk_control, _, _), ik_joint, joint in zip(fk[skip:], ik_chain, chain[skip:]):
-            constraint = cmds.orientConstraint(
-                fk_control, ik_joint, joint, maintainOffset=False
-            )[0]
-            cmds.setAttr(constraint + ".interpType", 2)  # shortest path, no flips
-            fk_weight, ik_weight = cmds.orientConstraint(
-                constraint, query=True, weightAliasList=True
-            )
-            cmds.connectAttr(inverse + ".outputX", constraint + "." + fk_weight)
-            cmds.connectAttr(switch, constraint + "." + ik_weight)
+        reverse = self._utility("reverse", part, "fk_weight")
+        cmds.connectAttr(switch, reverse + ".inputX")
+        inverse = reverse + ".outputX"
+        for (fk_control, _, _), ik_joint, joint in zip(fk, ik_chain, chain):
+            self._blend(fk_control, ik_joint, joint, inverse, switch)
         cmds.connectAttr(switch, offset + ".visibility")
-        cmds.connectAttr(inverse + ".outputX", fk[skip][2] + ".visibility")
+        cmds.connectAttr(inverse, fk[0][2] + ".visibility")
+        return control, inverse
+
+    @staticmethod
+    def _blend(fk, ik, driven, fk_weight, ik_weight):
+        """Orient ``driven`` to FK or IK according to two weight plugs."""
+        constraint = cmds.orientConstraint(fk, ik, driven, maintainOffset=False)[0]
+        cmds.setAttr(constraint + ".interpType", 2)  # shortest path, no flips
+        aliases = cmds.orientConstraint(constraint, query=True, weightAliasList=True)
+        for weight, alias in zip((fk_weight, ik_weight), aliases):
+            cmds.connectAttr(weight, constraint + "." + alias)

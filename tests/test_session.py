@@ -2,7 +2,7 @@ import pytest
 
 from hand import DIGITS
 from hand_rigger.errors import HandRiggerError
-from hand_rigger.scene import builder, tools
+from hand_rigger.scene import builder, skin, tools
 from hand_rigger.session import DONE, PLACE, RIG, SETUP, Session
 
 
@@ -26,7 +26,7 @@ def test_painting_walks_through_every_landmark(hand):
     while session.target:
         seen.append(session.target)
         hand.paint(session.target)
-    assert seen == hand.order
+    assert seen == [m for m in hand.order if m not in ("elbow", "shoulder")]
     assert session.view().action == "Continue to rig options"
     assert hand.scene.context == "selectSuperContext"
 
@@ -42,7 +42,7 @@ def test_components_of_other_meshes_are_ignored(hand):
 def test_build_places_joints_inside_the_mesh(hand):
     session = hand.build()
     assert session.step == DONE, session.notice
-    assert len(hand.joints()) == 21
+    assert len(hand.joints()) == 22  # with the root
     x, y, z = hand.scene.positions("L_hand_index_01_jnt")
     assert (x, z) == pytest.approx(DIGITS["index"][0][::2])
     assert y == pytest.approx(0)  # painted at 0.2, on the skin
@@ -175,7 +175,7 @@ def test_ik_adds_a_switch_and_handle_per_digit(hand):
 def test_metacarpals_with_ik(hand):
     session = hand.build(ik=True, metacarpals=True)
     assert session.step == DONE
-    assert len(hand.joints()) == 25
+    assert len(hand.joints()) == 26
 
 
 def test_controls_can_be_left_out(hand):
@@ -183,16 +183,179 @@ def test_controls_can_be_left_out(hand):
     assert not [n for n in names(hand.scene, "transform") if n.endswith("_ctl")]
 
 
-def test_existing_skin_is_extended_not_replaced(hand):
-    arm = hand.scene.add("wrist", "joint")
-    hand.scene.add("skin", "skinCluster")
-    hand.scene.skins["skin"] = {"mesh": hand.mesh, "joints": ["|wrist"]}
-    session = hand.build(attach_to="wrist")
-    assert "already skinned" in session.notice
-    assert len(hand.scene.skins["skin"]["joints"]) == 17  # wrist, palm, 15 bones
+def skinned_arm(hand, weight=0.8):
+    """A mesh already skinned to an arm, with the hand weighted to the wrist."""
+    scene = hand.scene
+    arm = scene.add("L_forearm", "joint")
+    wrist = scene.add("L_wrist", "joint", arm)
+    scene.add("skin", "skinCluster")
+    paths = [scene.path(arm), scene.path(wrist)]
+    count = len(hand.landmarks) * 2
+    scene.skins["skin"] = {
+        "mesh": hand.mesh,
+        "joints": list(paths),
+        "weights": {
+            "{}.vtx[{}]".format(hand.mesh, i): {
+                paths[0]: 1 - weight,
+                paths[1]: weight,
+            }
+            for i in range(count)
+        },
+    }
+    return paths
+
+
+def test_hand_takes_over_the_wrist_weight_only(hand):
+    forearm, wrist = skinned_arm(hand)
+    session = hand.build(attach_to="L_wrist")
+    assert "vertices moved" in session.notice
+    weights = hand.scene.skins["skin"]["weights"]
+
+    def at(landmark):
+        i = hand.order.index(landmark) * 2
+        return weights["{}.vtx[{}]".format(hand.mesh, i)]
+
+    tip = at("index.tip")
+    assert tip[wrist] == 0 and tip[forearm] == pytest.approx(0.2)
+    assert sum(tip.values()) == pytest.approx(1)
+    assert max(tip, key=tip.get).endswith("L_hand_index_03_jnt")
+    assert at("elbow") == {forearm: pytest.approx(0.2), wrist: 0.8}
+
+
+def test_skeleton_goes_under_the_chosen_joint(hand):
+    _, wrist = skinned_arm(hand)
+    hand.build(attach_to="L_wrist")
+    palm = hand.scene.get("L_hand_palm_jnt")
+    assert hand.scene.path(palm.parent) == wrist
+    assert not hand.scene.find("hand_root_jnt")
     builder.remove_rig("L_hand_rig")
-    assert hand.scene.skins["skin"]["joints"] == ["|wrist"]
-    assert arm in hand.scene.nodes
+    assert not hand.joints() and hand.scene.find("L_wrist")
+    assert len(hand.scene.skins["skin"]["joints"]) == 2
+
+
+def test_skin_without_a_parent_joint_is_left_as_it_was(hand):
+    skinned_arm(hand)
+    before = repr(hand.scene.skins["skin"]["weights"])
+    session = hand.build()
+    assert "zero weight" in session.notice
+    assert repr(hand.scene.skins["skin"]["weights"]) == before
+
+
+def test_both_hands_share_one_root(hand):
+    hand.build(mirror=True)
+    for palm in ("L_hand_palm_jnt", "R_hand_palm_jnt"):
+        assert hand.scene.get(palm).parent.name == "hand_root_jnt"
+    builder.remove_rig("L_hand_rig")
+    assert hand.scene.find("hand_root_jnt")  # the right hand still needs it
+    builder.remove_rig("R_hand_rig")
+    assert not hand.scene.find("hand_root_jnt") and not hand.joints()
+
+
+def test_full_arm_chain_and_ik(hand):
+    session = hand.build(arm="arm")
+    assert session.step == DONE
+    assert hand.scene.path(hand.scene.get("L_hand_palm_jnt")) == (
+        "|hand_skeleton|hand_root_jnt|L_hand_shoulder_jnt|L_hand_elbow_jnt"
+        "|L_hand_palm_jnt"
+    )
+    assert "armIK" in hand.scene.get("L_hand_arm_settings").attrs
+    assert hand.scene.positions("L_hand_arm_ikh") == pytest.approx((0, 0.2, 0), abs=0.3)
+    assert hand.scene.positions("L_hand_palm_ctl") == pytest.approx(
+        hand.scene.positions("L_hand_palm_jnt")
+    )
+
+
+@pytest.mark.parametrize("options", [{"arm": "forearm"}, {"arm": "arm", "ik": False}])
+def test_arm_without_ik(hand, options):
+    hand.build(**options)
+    assert not hand.scene.find("L_hand_arm_settings")
+    assert hand.scene.get("L_hand_elbow_ctl")
+
+
+@pytest.mark.parametrize("ik", [True, False])
+def test_controls_never_drive_their_own_parents(hand, ik):
+    """Sliders that move a node above their own control make a cycle."""
+    hand.build(arm="arm", ik=ik, metacarpals=True)
+    scene = hand.scene
+    drivers = {}
+    for (node, _), (source, _) in scene.connections.items():
+        if node.name != "L_hand_rig":  # only records which nodes belong to it
+            drivers.setdefault(node, set()).add(source)
+    for node in scene.nodes:
+        if node.parent:
+            drivers.setdefault(node, set()).add(node.parent)
+        if node.kind == "constraint":
+            # The constraint moves the node it sits under.
+            drivers[node].discard(node.parent)
+            drivers.setdefault(node.parent, set()).add(node)
+            drivers[node] |= {scene.get(t) for t in node.attrs["targets"]}
+    done, active = set(), set()
+
+    def visit(node):
+        assert node not in active, "cycle through " + node.name
+        if node in done:
+            return
+        active.add(node)
+        for driver in drivers.get(node, ()):
+            visit(driver)
+        active.remove(node)
+        done.add(node)
+
+    for node in list(drivers):
+        visit(node)
+
+
+@pytest.mark.parametrize("template", ["unreal", "{type}_{side}_{part}"])
+def test_whole_rig_follows_the_convention(hand, template):
+    session = hand.build(naming_template=template, arm="arm", mirror=True)
+    assert session.step == DONE
+    joints = [n.name for n in hand.scene.nodes if n.kind == "joint"]
+    if template == "unreal":
+        assert {"root", "upperarm_l", "lowerarm_l", "hand_l", "index_01_r"} <= set(joints)
+    else:
+        assert all(n.startswith(("jnt_", "ik_")) for n in joints)
+
+
+def test_preview_is_live_and_leaves_nothing_behind(hand):
+    session = hand.start()
+    hand.paint_all()
+    before, undos = len(hand.scene.nodes), len(hand.scene.undo_stack)
+    session.primary()
+
+    def preview():
+        return [n for n in hand.scene.nodes if n.name.startswith("handRiggerPreview_")]
+
+    assert session.step == RIG and len(preview()) == 21 and hand.scene.xray
+    session.spec.digit("index").joints = 6
+    session.tick()
+    assert len(preview()) == 23
+    session.set_fist(5)
+    assert -45 in [n.attrs.get("rotateZ") for n in preview()]
+    assert len(hand.scene.undo_stack) == undos and hand.scene.recording
+    session.back()
+    assert len(hand.scene.nodes) == before and not hand.scene.xray
+
+
+def test_preview_explains_guides_that_cannot_work(hand):
+    session = hand.start()
+    hand.paint_all()
+    node = hand.scene.get("L_hand_index_base_guide")
+    node.local = list(hand.scene.get("L_hand_index_tip_guide").local)
+    session.primary()
+    assert "on top of each other" in session.view().text
+    assert not session.view().enabled
+
+
+def test_undo_restores_rig_options(hand):
+    session = hand.start()
+    hand.paint_all()
+    session.primary()
+    session.spec.mirror = True
+    session.save_options()
+    session.undo()
+    assert session.spec.mirror is False and session.spec_version == 1
+    session.undo()  # the last guide
+    assert session.step == PLACE and session.target == "pinky.tip"
 
 
 def test_name_clash_is_caught_before_anything_changes(hand):
@@ -207,7 +370,7 @@ def test_failed_build_is_rolled_back(hand, monkeypatch):
     def explode(*_):
         raise RuntimeError("skin failed")
 
-    monkeypatch.setattr(builder, "bind", explode)
+    monkeypatch.setattr(skin, "bind", explode)
     with pytest.raises(RuntimeError):
         hand.build()
     assert hand.session.step == RIG and not hand.joints()

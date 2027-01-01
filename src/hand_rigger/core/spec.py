@@ -3,13 +3,21 @@
 import json
 import re
 
+from . import naming
+
 LEFT, RIGHT, CENTER = "L", "R", "C"
 MIN_JOINTS, MAX_JOINTS = 2, 10
-MAX_DIGITS = 10
+MAX_DIGITS = 20
+AUTO_IK_JOINTS = range(3, 6)
+
+HAND, FOREARM, ARM = "hand", "forearm", "arm"
+PALM, ELBOW, SHOULDER = "palm", "elbow", "shoulder"
+ARM_PARTS = {HAND: (), FOREARM: (ELBOW,), ARM: (ELBOW, SHOULDER)}
 
 PRESETS = (
     ("Human (5 digits)", ("thumb", "index", "middle", "ring", "pinky")),
     ("Cartoon (4 digits)", ("thumb", "index", "middle", "pinky")),
+    ("Six fingers", ("thumb", "index", "middle", "ring", "pinky", "sixth")),
     ("Claw (3 digits)", ("inner", "middle", "outer")),
 )
 
@@ -31,13 +39,25 @@ def parse_digit_names(text):
 
 
 class DigitSpec(object):
-    def __init__(self, name, joints=4):
+    def __init__(self, name, joints=4, ik=None):
         self.name = name
+        self.ik = ik  # None lets the tool choose
         self.joints = max(MIN_JOINTS, min(MAX_JOINTS, int(joints)))
 
     @property
     def is_thumb(self):
         return self.name.lower().startswith("thumb")
+
+    @property
+    def uses_ik(self):
+        """Whether an IK switch suits this digit, unless the user has said.
+
+        Two joints cannot bend. From six up, one pole vector bends the chain
+        unevenly and FK gives better poses.
+        """
+        if self.joints < 3:
+            return False
+        return self.joints in AUTO_IK_JOINTS if self.ik is None else self.ik
 
     @property
     def label(self):
@@ -49,16 +69,19 @@ class HandSpec(object):
         "metacarpals": False,
         "center": True,
         "controls": True,
-        "ik": False,
+        "ik": True,
         "bind": True,
         "mirror": False,
     }
 
-    def __init__(self, name="hand", side=LEFT, digits=None, attach_to="", **options):
+    def __init__(self, name="hand", side=LEFT, digits=None, attach_to="", arm=HAND,
+                 naming_template=naming.DEFAULT, **options):
         self.name = name
         self.side = side
         self.digits = digits or [DigitSpec(n) for n in PRESETS[0][1]]
         self.attach_to = attach_to
+        self.arm = arm
+        self.naming_template = naming_template
         for key, default in self.OPTIONS.items():
             setattr(self, key, bool(options.get(key, default)))
 
@@ -69,6 +92,11 @@ class HandSpec(object):
     @property
     def can_mirror(self):
         return self.side != CENTER
+
+    @property
+    def body_parts(self):
+        """Landmarks that are not digits, in the order they are placed."""
+        return (PALM,) + ARM_PARTS[self.arm]
 
     def digit(self, name):
         return next(d for d in self.digits if d.name == name)
@@ -84,7 +112,9 @@ class HandSpec(object):
             name=self.name,
             side=self.side,
             attach_to=self.attach_to,
-            digits=[[d.name, d.joints] for d in self.digits],
+            arm=self.arm,
+            naming_template=self.naming_template,
+            digits=[[d.name, d.joints, d.ik] for d in self.digits],
         )
         return json.dumps(data, sort_keys=True)
 

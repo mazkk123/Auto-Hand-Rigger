@@ -9,7 +9,7 @@ from maya import cmds
 from ..core import vector as v
 from ..core.spec import HandSpec
 
-PALM, BASE, TIP, CURVE = "palm", "base", "tip", "curve"
+BASE, TIP, CURVE = "base", "tip", "curve"
 
 _KEY = "handRiggerKey"
 _SPEC = "handRiggerSpec"
@@ -82,8 +82,13 @@ class Guides(object):
             cmds.rename(group, spec.prefix + "_guides")
 
     @property
+    def spec_text(self):
+        """The saved settings exactly as stored, for spotting an undo."""
+        return cmds.getAttr(self.group + "." + _SPEC)
+
+    @property
     def spec(self):
-        return HandSpec.from_json(cmds.getAttr(self.group + "." + _SPEC))
+        return HandSpec.from_json(self.spec_text)
 
     @property
     def mesh(self):
@@ -144,7 +149,7 @@ class Guides(object):
             cmds.delete(doomed)
 
     def points(self):
-        """Current positions: (palm or None, {digit: points})."""
+        """Current positions: ({body part: point}, {digit: points})."""
         nodes = self.nodes()
 
         def position(landmark):
@@ -154,14 +159,16 @@ class Guides(object):
                 )
             )
 
-        digits = {}
+        body, digits = {}, {}
         for landmark in nodes:
             digit, _, part = landmark.partition(".")
-            if part == CURVE:
+            if not part:
+                body[digit] = position(landmark)
+            elif part == CURVE:
                 digits[digit] = sample_curve(nodes[landmark])
             elif part == BASE and key(digit, TIP) in nodes:
                 digits[digit] = [position(landmark), position(key(digit, TIP))]
-        return (position(PALM) if PALM in nodes else None), digits
+        return body, digits
 
     def _name(self, landmark):
         prefix = self.group.split("|")[-1].replace("_guides", "")

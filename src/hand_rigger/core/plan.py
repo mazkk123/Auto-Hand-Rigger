@@ -10,7 +10,8 @@ the hand and Z is the hinge, so a negative Z rotation always curls the finger.
 import math
 
 from . import vector as v
-from .spec import RIGHT, other_side
+from .naming import make_name
+from .spec import ELBOW, PALM, RIGHT, SHOULDER, other_side
 from ..errors import HandRiggerError
 
 SEGMENT, METACARPAL, TIP = "segment", "metacarpal", "tip"
@@ -21,8 +22,8 @@ THUMB_ROLL = 45.0  # degrees the thumb hinge is turned from the finger hinges
 
 
 class JointPlan(object):
-    def __init__(self, name, role, matrix, radius):
-        self.name = name
+    def __init__(self, part, role, matrix, radius):
+        self.part = part
         self.role = role
         self.matrix = matrix
         self.radius = radius
@@ -36,8 +37,9 @@ class JointPlan(object):
 
 
 class DigitPlan(object):
-    def __init__(self, name, is_thumb, joints, spread):
+    def __init__(self, name, is_thumb, joints, spread, ik=False):
         self.name = name
+        self.ik = ik
         self.is_thumb = is_thumb
         self.joints = joints
         self.spread = spread
@@ -49,19 +51,29 @@ class DigitPlan(object):
 
 
 class HandPlan(object):
-    def __init__(self, prefix, side, palm, digits, size):
-        self.prefix = prefix
+    def __init__(self, template, side, rig, palm, digits, size, arm=(), arm_ik=False):
+        self.template = template
         self.side = side
+        self.rig = rig
+        self.arm_ik = arm_ik
+        self.arm = list(arm)  # shoulder then elbow, as far as they were asked for
         self.palm = palm
         self.digits = digits
         self.size = size
 
+    def name(self, part, kind):
+        return make_name(self.template, self.side, self.rig, part, kind)
+
+    @property
+    def label(self):
+        return "{}_{}".format(self.side, self.rig)
+
     @property
     def root(self):
-        return self.prefix + "_rig"
+        return self.name("", "rig")
 
     def joints(self):
-        return [self.palm] + [j for d in self.digits for j in d.joints]
+        return self.arm + [self.palm] + [j for d in self.digits for j in d.joints]
 
 
 def joint_fractions(count):
@@ -133,20 +145,38 @@ def _spread_weights(digits):
     return {d.name: weights.get(d.name, 0.0) for d in digits}
 
 
-def make_plan(spec, palm, digit_points, probe=None):
+def _plan_arm(arm_points, palm, hand_aim, up, side, radius):
+    """Shoulder and elbow joints. Negative Z bends the elbow, as in a finger."""
+    names = (SHOULDER, ELBOW)[-len(arm_points) :]
+    points = list(arm_points) + [palm]
+    # With the palm down an elbow points away from the thumb, not upward.
+    thumbward = v.cross(hand_aim, up)
+    back = v.scale(thumbward, 1.0 if side == RIGHT else -1.0)
+    if len(points) == 3:
+        chord = v.normalize(v.sub(points[2], points[0]))
+        bend = v.reject(v.sub(points[1], points[0]), chord)
+        if v.length(bend) > 0.02 * v.distance(points[0], points[2]):
+            back = v.normalize(bend)
+    return [
+        JointPlan(name, SEGMENT, v.matrix(v.basis(v.sub(b, a), back), a), radius)
+        for name, a, b in zip(names, points, points[1:])
+    ]
+
+
+def make_plan(spec, palm, digit_points, probe=None, arm_points=()):
     """Plan one hand.
 
     ``digit_points`` maps digit names to two or more points. A digit with
     exactly as many points as joints uses them unchanged. ``probe(point,
     direction)`` returns the point moved to the middle of the mesh and the local
-    half thickness (or None).
+    half thickness (or None). ``arm_points`` run from the shoulder down.
     """
     chains = {}
     for digit in spec.digits:
         points = digit_points.get(digit.name)
         if not points or len(points) < 2:
             raise HandRiggerError("{} has no guide yet.".format(digit.label))
-        if v.polyline_length(points) < 1e-4:
+        if v.polyline_length(points) < 1e-4 * v.distance(points[0], palm):
             raise HandRiggerError(
                 "The {} guides are on top of each other.".format(digit.label)
             )
@@ -175,7 +205,7 @@ def make_plan(spec, palm, digit_points, probe=None):
     palm, palm_radius = centered(palm, up)
     aim = v.sub(v.average(bases.values()), palm)
     palm_joint = JointPlan(
-        "{}_palm".format(spec.prefix),
+        PALM,
         SEGMENT,
         v.matrix(v.basis(aim, up), palm),
         max(palm_radius, size * 0.2),
@@ -204,17 +234,45 @@ def make_plan(spec, palm, digit_points, probe=None):
                 label = "{:02d}".format(number)
             joints.append(
                 JointPlan(
-                    "{}_{}_{}".format(spec.prefix, digit.name, label),
+                    "{}_{}".format(digit.name, label),
                     role,
                     v.matrix(axes, positions[i]),
                     placed[i][1],
                 )
             )
-        digits.append(DigitPlan(digit.name, digit.is_thumb, joints, weights[digit.name]))
-    return HandPlan(spec.prefix, spec.side, palm_joint, digits, size)
+        digits.append(
+            DigitPlan(
+                digit.name,
+                digit.is_thumb,
+                joints,
+                weights[digit.name],
+                spec.controls and spec.ik and digit.uses_ik,
+            )
+        )
+    arm = []
+    if arm_points:
+        arm_points = list(arm_points)
+        # A line through the shoulder would cross the torso, so only the elbow
+        # is centered. The shoulder stays at the middle of the painted ring.
+        arm_points[-1] = centered(arm_points[-1], up)[0]
+        for a, b in zip(arm_points, arm_points[1:] + [palm]):
+            if v.distance(a, b) < 0.05 * size:
+                raise HandRiggerError("The arm guides are too close together.")
+        hand_aim = palm_joint.axis(0)
+        arm = _plan_arm(arm_points, palm, hand_aim, up, spec.side, size * 0.35)
+    return HandPlan(
+        spec.naming_template,
+        spec.side,
+        spec.name,
+        palm_joint,
+        digits,
+        size,
+        arm,
+        spec.controls and spec.ik and len(arm) == 2,
+    )
 
 
-def mirror_plan(plan, name):
+def mirror_plan(plan):
     """The same hand reflected across the world YZ plane."""
 
     def flip(joint):
@@ -222,19 +280,26 @@ def mirror_plan(plan, name):
         x, y = (-x[0], x[1], x[2]), (-y[0], y[1], y[2])
         px, py, pz = joint.position
         return JointPlan(
-            joint.name.replace(plan.prefix, prefix, 1),
+            joint.part,
             joint.role,
             v.matrix((x, y, v.cross(x, y)), (-px, py, pz)),
             joint.radius,
         )
 
-    side = other_side(plan.side)
-    prefix = "{}_{}".format(side, name)
     digits = [
-        DigitPlan(d.name, d.is_thumb, [flip(j) for j in d.joints], d.spread)
+        DigitPlan(d.name, d.is_thumb, [flip(j) for j in d.joints], d.spread, d.ik)
         for d in plan.digits
     ]
-    return HandPlan(prefix, side, flip(plan.palm), digits, plan.size)
+    return HandPlan(
+        plan.template,
+        other_side(plan.side),
+        plan.rig,
+        flip(plan.palm),
+        digits,
+        plan.size,
+        [flip(j) for j in plan.arm],
+        plan.arm_ik,
+    )
 
 
 def pole_position(joints, size):

@@ -53,8 +53,8 @@ def test_errors_stay_visible_until_the_next_action(panel, hand):
 
 def test_custom_digits(panel, hand):
     assert not panel._digits.isVisible()
-    panel._preset.setCurrentIndex(3)
-    panel._preset_changed(3)
+    panel._preset.setCurrentIndex(4)
+    panel._preset_changed(4)
     assert panel._digits.isVisible()
     panel._digits_changed("a, b, c, d, e, f")
     assert len(hand.session.spec.digits) == 6
@@ -66,3 +66,19 @@ def test_hiding_the_panel_puts_the_tool_down(panel, hand):
     panel.hide()
     assert hand.scene.context == "selectSuperContext"
     assert not panel._timer.isActive()
+
+
+def test_auto_ik_can_be_overridden_and_undone(panel, hand):
+    hand.start()
+    hand.paint_all()
+    panel._tick()
+    panel._primary.click()
+    assert panel._ik_boxes["index"].isChecked()
+    panel._count_boxes["index"].setValue(7)
+    assert not panel._ik_boxes["index"].isChecked()  # too long for one pole
+    panel._ik_boxes["index"].click()
+    assert hand.session.spec.digit("index").ik is True
+    panel._undo.click()
+    assert not panel._ik_boxes["index"].isChecked()
+    panel._undo.click()
+    assert panel._count_boxes["index"].value() == 4

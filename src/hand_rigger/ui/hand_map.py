@@ -2,8 +2,8 @@
 
 import math
 
-from ..core.spec import RIGHT
-from ..scene.guides import BASE, CURVE, PALM, TIP, key
+from ..core.spec import PALM, RIGHT
+from ..scene.guides import BASE, CURVE, TIP, key
 from .qt import Qt, QtCore, QtGui, QtWidgets, Signal
 
 ACCENT = "#5fb2d9"
@@ -17,7 +17,9 @@ class HandMap(QtWidgets.QWidget):
 
     def __init__(self, parent=None):
         super(HandMap, self).__init__(parent)
+        self._state = None
         self._digits = []  # (name, is_thumb)
+        self._body = (PALM,)
         self._side = ""
         self._done = frozenset()
         self._target = None
@@ -27,17 +29,19 @@ class HandMap(QtWidgets.QWidget):
         self.setMouseTracking(True)
         self.setAccessibleName("Hand guide map")
 
-    def show_state(self, digits, side, labels, done, target):
+    def show_state(self, body, digits, side, labels, done, target):
         """``labels`` maps every landmark key to a readable name."""
-        state = (digits, side, labels, done, target)
-        if state != (self._digits, self._side, self._labels, self._done, self._target):
-            self._digits, self._side, self._labels, self._done, self._target = state
+        state = (body, digits, side, labels, done, target)
+        if state != self._state:
+            self._state = state
+            self._body, self._digits, self._side = body, digits, side
+            self._labels, self._done, self._target = labels, done, target
             self.update()
 
     # Geometry, in a unit square with the origin at the top left
 
     def _shapes(self):
-        """Map each digit to its (knuckle, tip) and give the palm position."""
+        """Map each digit to its (knuckle, tip), and each body part to its place."""
         fingers = [name for name, is_thumb in self._digits if not is_thumb]
         shapes = {}
         for name, is_thumb in self._digits:
@@ -52,7 +56,17 @@ class HandMap(QtWidgets.QWidget):
             shapes = {
                 n: tuple((1.0 - x, y) for x, y in points) for n, points in shapes.items()
             }
-        return (0.5, 0.86), shapes
+        body = dict(zip(self._body, ((0.5, 0.86), (0.5, 1.15), (0.5, 1.42))))
+        # Shrink the hand to leave room for an arm below it.
+        size = {1: 1.0, 2: 0.8, 3: 0.66}[len(self._body)]
+
+        def fit(point):
+            return (0.5 + (point[0] - 0.5) * size, point[1] * size)
+
+        return (
+            {name: fit(point) for name, point in body.items()},
+            {name: (fit(base), fit(tip)) for name, (base, tip) in shapes.items()},
+        )
 
     def _to_widget(self, point):
         extent = min(self.width(), self.height())
@@ -61,8 +75,8 @@ class HandMap(QtWidgets.QWidget):
         return QtCore.QPointF(left + point[0] * extent, top + point[1] * extent)
 
     def _dots(self):
-        palm, shapes = self._shapes()
-        dots = {PALM: self._to_widget(palm)}
+        body, shapes = self._shapes()
+        dots = {name: self._to_widget(point) for name, point in body.items()}
         for name, (base, tip) in shapes.items():
             dots[key(name, BASE)] = self._to_widget(base)
             dots[key(name, TIP)] = self._to_widget(tip)
@@ -101,10 +115,12 @@ class HandMap(QtWidgets.QWidget):
         painter.setBrush(QtGui.QColor(HAND))
         bases = [dots[key(name, BASE)] for name, _ in self._digits]
         painter.drawPolygon(QtGui.QPolygonF(bases + [dots[PALM]]))
+        for a, b in zip(self._body, self._body[1:]):
+            painter.drawLine(dots[a], dots[b])
         for name, _ in self._digits:
             painter.drawLine(dots[key(name, BASE)], dots[key(name, TIP)])
 
-        radius = max(6.0, extent * 0.028)
+        radius = max(5.0, extent * min(0.028, 0.2 / max(len(self._digits), 1)))
         for landmark, point in dots.items():
             if self._is_target(landmark):
                 self._draw_ring(painter, point, radius)

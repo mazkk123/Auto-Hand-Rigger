@@ -7,13 +7,24 @@ whatever ``view`` returns and forwards clicks to the methods here.
 
 from .core import plan as planning
 from .core import vector as v
-from .core.spec import DigitSpec, HandSpec, mirror_name
+from .core import naming
+from .core.spec import (
+    ELBOW,
+    MAX_JOINTS,
+    PALM,
+    SHOULDER,
+    HandSpec,
+    mirror_name,
+)
 from .errors import HandRiggerError
-from .scene import builder, mesh as meshes, tools
-from .scene.guides import BASE, CURVE, PALM, TIP, Guides, key, sample_curve
-from .scene.undo import undo_chunk
+from .scene import builder, mesh as meshes, skin, tools
+from .scene.guides import BASE, CURVE, TIP, Guides, key, sample_curve
+from .scene.preview import Preview
+from .scene.undo import next_undo, undo, undo_chunk
 
 SETUP, PLACE, RIG, DONE = range(4)
+
+_RESERVED = (PALM, ELBOW, SHOULDER, "arm", "root")
 
 
 class View(object):
@@ -33,6 +44,7 @@ class Session(object):
     def __init__(self, viewport=None, probe=meshes.ThicknessProbe):
         self.viewport = viewport or tools.ViewportTools()
         self._probe = probe
+        self._preview = Preview()
         self._reset()
 
     def _reset(self):
@@ -43,8 +55,13 @@ class Session(object):
         self.guides = None
         self.placed = frozenset()
         self.notice = ""
+        self.spec_version = 0  # goes up when undo changes the settings
+        self.fist = 0.0  # how far the preview is curled, 0 to 10
+        self.problem = ""  # why the rig cannot be built as things stand
         self._candidates = []
         self._selected = 0
+        self._saved_spec = None
+        self._previewed = None
 
     # Reading state
 
@@ -78,13 +95,11 @@ class Session(object):
 
     @property
     def all_placed(self):
-        return PALM in self.placed and all(
-            self.digit_done(d.name) for d in self.spec.digits
-        )
+        return all(self.landmark_done(m) for m in self._landmarks())
 
     def label(self, landmark):
-        if landmark == PALM:
-            return "palm"
+        if landmark in self.spec.body_parts:
+            return landmark
         digit, _, part = landmark.partition(".")
         name = self.spec.digit(digit).label
         return name + {BASE: " knuckle", TIP: " tip", CURVE: ""}[part]
@@ -129,9 +144,11 @@ class Session(object):
             title = "Paint the " + name.lower()
             text = {
                 PALM: "Paint all the way around the wrist, where the hand starts.",
+                ELBOW: "Paint a ring all the way around the elbow.",
+                SHOULDER: "Paint a ring around the top of the arm, at the shoulder.",
                 BASE: "Paint a ring around the joint where this digit starts.",
                 TIP: "Paint the last few faces at the very end of this digit.",
-            }[self.target.partition(".")[2] or PALM]
+            }[self.target.partition(".")[2] or self.target]
             text += " Hold B and drag to resize the brush."
             if self._selected or active:
                 return View(title, text, "Set " + name, bool(self._selected))
@@ -152,29 +169,34 @@ class Session(object):
         )
 
     def _rig_view(self):
+        if self.problem:
+            return View("Choose rig options", self.problem, "Build rig", False)
         if self.is_rebuild:
             return View(
                 "Choose rig options",
-                "Rebuilding replaces the current rig, including its skin weights "
-                "and any animation on its controls.",
+                "The preview skeleton shows the new rig. Rebuilding replaces the "
+                "current one, including its skin weights and any animation on its "
+                "controls.",
                 "Rebuild rig",
             )
         return View(
             "Choose rig options",
-            "You can come back and change these after building.",
+            "The skeleton in the viewport is a live preview. Nothing is rigged "
+            "until you build.",
             "Build rig",
         )
 
     def _done_view(self):
         text = "One undo removes the rig. Go back to adjust and rebuild it."
         if self.spec.controls:
-            text = "Select the palm control for fist, spread and curl sliders. " + text
+            text = "Select the palm control for wrist, fist, spread and curl sliders. " + text
         return View("Rig built", text, "Rig another hand")
 
     # Moving through the workflow
 
     def resume(self):
         """Pick up unfinished guides already in the scene, if there are any."""
+        self._preview.clear()  # one may have been saved with the scene
         for guides in Guides.in_scene():
             if not guides.rig_roots and guides.mesh:
                 self._adopt(guides)
@@ -197,6 +219,7 @@ class Session(object):
 
     def back(self):
         self.notice = ""
+        self._clear_preview()
         if self.step == DONE:
             self.guides.show(True)
         self.viewport.release()
@@ -208,10 +231,38 @@ class Session(object):
     def pause(self):
         """The panel was hidden or closed."""
         self.viewport.release()
+        self._clear_preview()
 
     def save_options(self):
         if self.guides:
-            self.guides.save(self.spec)
+            with undo_chunk("Change rig options"):
+                self._save()
+
+    @property
+    def undo_name(self):
+        return next_undo()
+
+    def undo(self):
+        """The same as Ctrl+Z in the viewport."""
+        self.notice = ""
+        undo()
+        self.tick()
+
+    def set_fist(self, amount):
+        self.fist = amount
+        self._preview.pose(amount)
+
+    def _save(self, mesh=None):
+        self.guides.save(self.spec, mesh)
+        self._saved_spec = self.guides.spec_text
+
+    def _sync_spec(self):
+        """Follow undo and redo of settings, which are stored on the guides."""
+        text = self.guides.spec_text
+        if text != self._saved_spec:
+            self._saved_spec = text
+            self.spec = self.guides.spec
+            self.spec_version += 1
 
     def set_method(self, method):
         if method != self.method:
@@ -228,8 +279,11 @@ class Session(object):
         """Catch up with the scene. Returns True when a stroke was captured."""
         if self.guides and not self._guides_alive():
             self.viewport.release()
+            self._clear_preview()
             self._reset()
             self.notice = "The guides are no longer in the scene, so you are back at Setup."
+        if self.step != SETUP:
+            self._sync_spec()
         if self.step == SETUP:
             self._candidates = meshes.selected_meshes()
         elif self.step == PLACE:
@@ -238,6 +292,13 @@ class Session(object):
                 self._selected = len(meshes.selected_components(self.mesh))
             elif self.target and self.method == tools.SKETCH:
                 return self._capture_stroke()
+        elif self.step == RIG:
+            self._sync_placed()
+            if self.target:
+                self._clear_preview()
+                self._go_place(None)
+            else:
+                self._update_preview()
         elif self.step == DONE:
             if not any(builder.is_rig(r) for r in self.guides.rig_roots):
                 self.step = RIG  # the build was undone, or the rig deleted
@@ -253,33 +314,39 @@ class Session(object):
             raise HandRiggerError("Give the rig a name.")
         if not spec.digits:
             raise HandRiggerError("Add at least one digit.")
-        if any(d.name.lower() == PALM for d in spec.digits):
-            raise HandRiggerError('A digit cannot be called "palm".')
+        for digit in spec.digits:
+            if digit.name.lower() in _RESERVED:
+                raise HandRiggerError(
+                    'A digit cannot be called "{}".'.format(digit.name)
+                )
+        naming.check_template(spec.naming_template)
         if sum(d.is_thumb for d in spec.digits) > 1:
             raise HandRiggerError(
                 "Only one digit name can start with thumb. Rename the others."
             )
         with undo_chunk("Start hand guides"):
             if self.guides:
-                self.guides.save(spec, mesh)
+                self._save(mesh)
             else:
                 same_name = [
                     g for g in Guides.in_scene() if g.spec.prefix == spec.prefix
                 ]
                 if same_name:
                     self._adopt(same_name[0])
-                    self.guides.save(self.spec, mesh)
+                    self._save(mesh)
                     self.notice = "Found existing guides for {}, so using those.".format(
                         spec.prefix
                     )
                 else:
                     self.guides = Guides.create(spec, mesh)
+                    self._saved_spec = self.guides.spec_text
             self.guides.show(True)
             self._go_place(None)
 
     def _adopt(self, guides):
         self.guides = guides
         self.spec = guides.spec
+        self._saved_spec = guides.spec_text
 
     def _guides_alive(self):
         return bool(self.guides.group and self.guides.mesh)
@@ -287,7 +354,7 @@ class Session(object):
     # Placing
 
     def _landmarks(self):
-        result = [PALM]
+        result = list(self.spec.body_parts)
         for digit in self.spec.digits:
             parts = (BASE, TIP) if self.method == tools.PAINT else (CURVE,)
             result += [key(digit.name, part) for part in parts]
@@ -295,15 +362,15 @@ class Session(object):
 
     def _translate(self, landmark):
         """The current method's version of a landmark."""
-        if landmark == PALM:
-            return PALM
+        if "." not in landmark:
+            return landmark
         digit, _, part = landmark.partition(".")
         if self.method != tools.PAINT:
             return key(digit, CURVE)
         return key(digit, BASE if part == CURVE else part)
 
     def _kind(self, landmark):
-        return tools.PAINT if landmark == PALM else self.method
+        return self.method if "." in landmark else tools.PAINT
 
     def _go_place(self, after):
         """Enter the Place step at the next landmark that still needs placing."""
@@ -346,6 +413,7 @@ class Session(object):
         if self.target is None:
             self.viewport.release()
             self.step = RIG
+            self._update_preview()
             return
         kind = self._kind(self.target)
         if kind == tools.PAINT:
@@ -387,86 +455,150 @@ class Session(object):
                 return True
             self.notice = ""
             if exact:
-                self.spec.digits = [
-                    DigitSpec(d.name, len(points)) if d.name == digit else d
-                    for d in self.spec.digits
-                ]
-                self.guides.save(self.spec)
+                self.spec.digit(digit).joints = min(len(points), MAX_JOINTS)
+                self._save()
             self.guides.set_curve(digit, points, smooth=not exact)
             self._go_place(done)
         return True
 
     # Building
 
-    def _build(self):
-        spec, mesh = self.spec, self.mesh
-        palm, digit_points = self.guides.points()
-        if palm is None:
-            raise HandRiggerError("The palm has no guide yet.")
+    def _plans(self, body, digit_points):
+        """Plan the rig, and the mirrored hand if there is one."""
+        spec = self.spec
+        for part in spec.body_parts:
+            if part not in body:
+                raise HandRiggerError("The {} has no guide yet.".format(part))
+        palm = body[PALM]
         reach = max(
             [v.distance(palm, p) for points in digit_points.values() for p in points]
             or [0.0]
         )
-        probe = self._probe(mesh, reach * 0.5) if spec.center else None
-        plans = [planning.make_plan(spec, palm, digit_points, probe)]
+        probe = self._probe(self.mesh, reach * 0.5) if spec.center else None
+        arm = [body[part] for part in reversed(spec.body_parts[1:])]
+        plans = [planning.make_plan(spec, palm, digit_points, probe, arm)]
         if spec.mirror and spec.can_mirror:
-            plans.append(planning.mirror_plan(plans[0], spec.name))
+            plans.append(planning.mirror_plan(plans[0]))
+        return plans
 
-        wanted = self.guides.rig_roots + [p.root for p in plans]
-        old = [r for r in dict.fromkeys(wanted) if builder.is_rig(r)]
-        builder.check_names(plans, old)
+    def _update_preview(self):
+        """Redraw the preview skeleton if a guide or a setting has changed."""
+        body, digit_points = self.guides.points()
+        inputs = (self.spec.to_json(), body, digit_points)
+        if inputs == self._previewed:
+            return
+        self._previewed = inputs
+        self.problem = ""
+        try:
+            self._preview.show(self._plans(body, digit_points), self.fist)
+        except HandRiggerError as error:
+            self._preview.clear()
+            self.problem = str(error)
+
+    def _clear_preview(self):
+        self._preview.clear()
+        self._previewed = None
+        self.problem = ""
+        self.fist = 0.0
+
+    def _build(self):
+        spec, mesh = self.spec, self.mesh
+        plans = self._plans(*self.guides.points())
+        old = [r for r in self._old_roots(plans) if builder.is_rig(r)]
         anchors, warnings = self._anchors(plans, old)
+        builder.check_names(plans, anchors, old)
 
         with undo_chunk("Build hand rig", rollback=True):
             for root in old:
                 builder.remove_rig(root)
-            joints, roots = [], []
+            makers = []
             for hand, anchor in zip(plans, anchors):
-                maker = builder.HandBuilder(hand, spec.controls, spec.ik)
-                roots.append(maker.build())
-                if anchor:
-                    builder.attach(roots[-1], anchor)
-                if meshes.contains(mesh, hand.palm.position):
-                    joints += maker.bind_joints
-                elif spec.bind:
-                    warnings.append(
-                        "{} is outside the mesh, so it was not bound.".format(hand.prefix)
-                    )
-            if spec.bind and joints and builder.bind(mesh, joints):
-                warnings.append(
-                    "The mesh was already skinned. The new joints were added with "
-                    "zero weight, ready to paint."
-                )
-            self.guides.rig_roots = roots
-            self.guides.save(spec)
+                parent = anchor or builder.shared_root(hand)
+                makers.append(builder.HandBuilder(hand, parent, spec.controls))
+                makers[-1].build()
+            if spec.bind:
+                warnings += self._skin(mesh, makers, anchors)
+            self.guides.rig_roots = [hand.root for hand in plans]
+            self._save()
             self.guides.show(False)
+        self._clear_preview()
         self.notice = " ".join(warnings)
         self.step = DONE
 
+    def _old_roots(self, plans):
+        names = self.guides.rig_roots + [p.root for p in plans]
+        return list(dict.fromkeys(names))
+
+    def _skin(self, mesh, makers, anchors):
+        """Bind every hand the mesh covers. Returns messages for the user."""
+        messages, covered = [], []
+        for maker, anchor in zip(makers, anchors):
+            if meshes.contains(mesh, maker.plan.palm.position):
+                covered.append((maker, anchor))
+            else:
+                messages.append(
+                    "{} is outside the mesh, so it was not bound.".format(
+                        maker.plan.label
+                    )
+                )
+        joints = [j for maker, _ in covered for j in maker.bind_joints]
+        existing = skin.skin_of(mesh)
+        if not joints:
+            return messages
+        if not existing:
+            skin.bind(mesh, joints)
+            return messages
+        skin.extend(existing, joints)
+        for maker, anchor in covered:
+            if anchor and skin.is_influence(existing, anchor):
+                count = skin.take_over(mesh, existing, anchor, maker)
+                messages.append(
+                    "{} vertices moved from {} to {}.".format(
+                        count, anchor.split("|")[-1], maker.plan.label
+                    )
+                )
+            else:
+                messages.append(
+                    "The mesh already had a skin, so the {} joints were added with "
+                    "zero weight, ready to paint.".format(maker.plan.label)
+                )
+        return messages
+
     def _anchors(self, plans, old):
-        """The existing joint each hand should follow, or None."""
+        """The existing joint each hand goes under, or None for the rig's own root."""
         target, warnings = self.spec.attach_to, []
         if not target:
             return [None] * len(plans), warnings
         if not builder.exists(target):
             raise HandRiggerError(
-                "{} no longer exists. Choose the wrist again.".format(target)
+                "{} no longer exists. Choose the parent joint again.".format(target)
             )
         if builder.inside(target, old):
-            raise HandRiggerError("The wrist must be a joint outside this hand rig.")
+            raise HandRiggerError("The parent must be a joint outside this hand rig.")
         anchors = [target]
         if len(plans) > 1:
-            mirrored = mirror_name(target.split("|")[-1])
-            found = mirrored != target.split("|")[-1] and builder.exists(mirrored)
-            anchors.append(mirrored if found else None)
-            if not found:
-                warnings.append("No matching wrist was found for the mirrored hand.")
+            name = target.split("|")[-1]
+            mirrored = mirror_name(name)
+            if mirrored == name:
+                anchors.append(target)  # a center joint carries both hands
+            elif builder.exists(mirrored):
+                anchors.append(mirrored)
+            else:
+                anchors.append(None)
+                warnings.append(
+                    "{} was not found, so the mirrored hand has its own root.".format(
+                        mirrored
+                    )
+                )
         return anchors, warnings
 
     def attach_to_selection(self):
-        """Use the selected joint as the wrist, or clear it if none is selected."""
+        """Put the hand under the selected joint, or clear it if none is selected."""
         self.notice = ""
-        self.spec.attach_to = builder.selected_transform(self.mesh) or ""
-        if not self.spec.attach_to:
-            self.notice = "Select the arm's wrist joint first, then click again."
+        joint = builder.selected_joint()
+        if joint and builder.inside(joint, self.guides.rig_roots):
+            raise HandRiggerError("The parent must be a joint outside this hand rig.")
+        self.spec.attach_to = joint or ""
+        if not joint:
+            self.notice = "No joint is selected, so the rig will have its own root."
         self.save_options()

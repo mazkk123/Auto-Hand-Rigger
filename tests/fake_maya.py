@@ -67,6 +67,7 @@ class Scene(object):
         self.symmetry, self.contexts = 0, set()
         self.undo_stack, self.open_chunk = [], None
         self.skins = {}
+        self.recording, self.xray = True, False
         self.masks = {
             "polymeshVertex": True,
             "polymeshEdge": False,
@@ -164,7 +165,9 @@ class Commands(object):
         if k.get("selection"):
             items = list(s.selection)
             if k.get("type"):
-                items = [i for i in items if "." not in i and s.get(i).kind in TRANSFORMS]
+                items = [
+                    i for i in items if "." not in i and s.get(i).kind == k["type"]
+                ]
             if k.get("long"):
                 return items
             return [i if "." in i else s.short(s.get(i)) for i in items]
@@ -326,7 +329,7 @@ class Commands(object):
         if query:
             if isinstance(node, list):
                 return [c for item in node for c in self._vertex(item)]
-            if ".cv[" in node:
+            if ".cv[" in node or ".vtx[*" in node:
                 shape = s.children(s.get(node))[0]
                 return [c for p in shape.points for c in p]
             return list(s.world(s.get(node))[12:15])
@@ -377,6 +380,9 @@ class Commands(object):
     def parentConstraint(self, *nodes, **k):
         return self._constraint(nodes[:-1], nodes[-1], "parentConstraint")
 
+    def pointConstraint(self, *nodes, **k):
+        return self._constraint(nodes[:-1], nodes[-1], "pointConstraint")
+
     def poleVectorConstraint(self, *nodes):
         return self._constraint(nodes[:-1], nodes[-1], "poleVectorConstraint")
 
@@ -412,6 +418,29 @@ class Commands(object):
             "mesh": mesh,
             "joints": [self.s.path(self.s.get(j)) for j in joints],
         }
+
+    def skinPercent(
+        self, skin, vertex, query=False, transform=None, transformValue=None, normalize=1
+    ):
+        s = self.s
+        held = s.skins[skin].setdefault("weights", {}).setdefault(vertex, {})
+        if query:
+            return held.get(s.path(s.get(transform)), 0.0)
+        for joint, value in transformValue:
+            held[s.path(s.get(joint))] = value
+
+    # Panels
+
+    def getPanel(self, type=None):
+        return ["modelPanel4"]
+
+    def modelPanel(self, name, exists=False):
+        return True
+
+    def modelEditor(self, panel, edit=False, query=False, jointXray=None):
+        if query:
+            return self.s.xray
+        self.s.xray = jointXray
 
     # Tools and selection
 
@@ -459,7 +488,12 @@ class Commands(object):
     def undoInfo(self, query=False, openChunk=False, closeChunk=False, **k):
         s = self.s
         if query:
+            if k.get("state"):
+                return s.recording
             return s.undo_stack[-1][0] if s.undo_stack else ""
+        if "stateWithoutFlush" in k:
+            s.recording = k["stateWithoutFlush"]
+            return
         if openChunk:
             s.open_chunk = (k["chunkName"], self._snapshot())
         else:

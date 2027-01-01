@@ -21,6 +21,8 @@ class Hand(object):
         for name, (base, tip) in DIGITS.items():
             self.landmarks[name + ".base"] = base
             self.landmarks[name + ".tip"] = tip
+        self.landmarks["elbow"] = (-10.0, 0.0, 0.0)
+        self.landmarks["shoulder"] = (-20.0, 0.0, 0.0)
         self.order = list(self.landmarks)
         # Two vertices per landmark, on the top skin either side of the point.
         points = []

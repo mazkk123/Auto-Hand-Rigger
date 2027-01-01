@@ -17,5 +17,15 @@ def undo_chunk(name, rollback=False):
     finally:
         cmds.undoInfo(closeChunk=True)
         # An empty chunk is not recorded, so check that the top entry is ours.
-        if failed and rollback and cmds.undoInfo(query=True, undoName=True) == name:
+        if failed and rollback and next_undo() == name:
             cmds.undo()
+
+
+def next_undo():
+    """Name of the step Ctrl+Z would undo, or an empty string."""
+    return cmds.undoInfo(query=True, undoName=True) or ""
+
+
+def undo():
+    if next_undo():
+        cmds.undo()

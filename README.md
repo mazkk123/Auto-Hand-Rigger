@@ -22,8 +22,9 @@ The panel shows one step at a time. The blue button always does the next thing.
 
 1. **Setup.** Select the hand mesh, then check the side and the digits. Pick
    *Custom* to type your own digit names, for example `inner, outer` for a claw.
-   List them from the thumb side outward. A name starting with `thumb` gets a
-   thumb hinge.
+   List them from the thumb side outward, up to 20. A name starting with `thumb` gets a
+   thumb hinge. *Include* adds a forearm or a full arm, and *Naming* sets how
+   every node is named.
 2. **Place guides.** Start with the palm, then do each digit. The hand map shows
    what is done and what is next. Click any dot to place it again.
 
@@ -35,24 +36,54 @@ The panel shows one step at a time. The blue button always does the next thing.
 
    You can switch method at any point. The yellow guides are normal objects: move
    them, undo them, or save the scene and carry on later.
-3. **Rig.** Choose the options and build. One undo removes the whole build.
+3. **Rig.** A preview skeleton appears in the viewport and follows every change.
+   Drag the slider to curl it. Nothing is rigged until you click **Build rig**.
+
+**Undo** in the panel is the same as Ctrl+Z. It steps back through guides and
+options, and removes a whole build in one go.
 
 ### Rig options
 
 - **Joints per digit**, 2 to 10, set for each digit.
+- **IK switches** blend a digit from FK to IK. The tool picks them for digits with
+  3 to 5 joints; tick or untick any digit to override it. Two joints cannot use
+  IK. A full arm also gets one, on the settings control at the shoulder.
 - **Center joints inside the mesh** moves joints from the skin to the middle of it.
 - **Metacarpal joints** add one joint in the palm for each finger.
-- **Animation controls** add FK controls. The palm control has `fist`, `spread`
-  and a curl slider for each digit.
-- **IK switch** adds an IK control and a 0-1 FK/IK blend to each digit with three
-  or more joints.
-- **Bind the mesh** skins it. If the mesh already has a skin, the new joints are
-  added to it with zero weight and your weights are left alone.
+- **Animation controls** add FK controls. The palm control has wrist bend, side
+  and twist, `fist`, `spread`, and a curl slider for each digit.
+- **Bind the mesh** skins it automatically. See below for meshes that already
+  have a skin.
 - **Mirror** builds the other hand, reflected across world X = 0.
-- **Attach to wrist joint** makes the hand follow an existing arm.
+- **Parent joint** puts the skeleton under a joint you select.
 
 Rebuilding replaces the rig, including skin weights painted on it and animation on
 its controls.
+
+### Hierarchy
+
+    hand_root_jnt              shared by the left and right hand
+      L_hand_shoulder_jnt      full arm only
+        L_hand_elbow_jnt       forearm or full arm
+          L_hand_palm_jnt      the wrist
+            L_hand_index_01_jnt ... L_hand_index_04_jnt
+
+If you choose a parent joint, the skeleton goes under it and no root is made, so
+the character keeps a single root. Each build checks that every joint has the
+planned name and parent, and undoes itself if one does not.
+
+### Naming
+
+Choose a preset, or *Custom* to write a template such as
+`{side}_{rig}_{part}_{type}`. `{side}`, `{part}` and `{type}` are required. The
+preset for Unreal follows the mannequin's names: `root`, `hand_l`, `index_01_l`.
+
+### Meshes that already have a skin
+
+Your skin is kept. With a parent joint that already influences the mesh, such as
+the wrist, the weight it has beyond the wrist is shared out to the new joints and
+no other joint's weight changes. Otherwise the new joints get zero weight, ready
+to paint.
 
 ## Code
 
