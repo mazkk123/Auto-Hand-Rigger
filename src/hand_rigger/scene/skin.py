@@ -14,14 +14,14 @@ def skin_of(mesh):
     return skins[0] if skins else None
 
 
-def bind(mesh, joints):
+def bind(mesh, joints, most=4):
     """Give an unskinned mesh automatic weights."""
     cmds.skinCluster(
         joints,
         mesh,
         toSelectedBones=True,
         bindMethod=1,  # closest in hierarchy: fingers do not grab each other
-        maximumInfluences=4,
+        maximumInfluences=most,
         obeyMaxInfluences=True,
         normalizeWeights=1,
     )
@@ -51,21 +51,57 @@ def take_over(mesh, skin, donor, builder):
     reach = plan.size * 1.5 + v.polyline_length(
         [j.position for j in plan.arm + [plan.palm]]
     )
-    flat = cmds.xform(
-        mesh + ".vtx[*]", query=True, worldSpace=True, translation=True
-    )
-    changed = 0
-    for i, point in enumerate(zip(flat[0::3], flat[1::3], flat[2::3])):
+
+    def share(point):
         offset = v.sub(point, start)
         if v.length(offset) > reach or v.dot(offset, forward) < 0:
+            return None
+        return weights.split(point, bones)
+
+    return _hand_over(mesh, skin, donor, share)
+
+
+def spread_twist(mesh, skin, builder):
+    """Spread the elbow joint's weight along its twist joints.
+
+    Automatic weights cannot do this: to them the forearm bone is always nearer
+    than joints lying on top of it.
+    """
+    plan = builder.plan
+    start, end = plan.arm[-1].position, plan.palm.position
+    along = v.sub(end, start)
+    elbow = builder.joint_name(plan.arm[-1])
+    joints = [elbow] + [builder.joint_name(j) for j in plan.twists]
+
+    def share(point):
+        fraction = v.dot(v.sub(point, start), along) / v.dot(along, along)
+        return weights.split_twist(fraction, joints) if fraction > 0 else None
+
+    return _hand_over(mesh, skin, elbow, share)
+
+
+def _hand_over(mesh, skin, donor, share):
+    """Replace the donor's weight on each vertex with ``share(point)`` of it.
+
+    ``share`` returns {joint: part of 1}, or None to leave the vertex alone.
+    Returns the number of vertices changed.
+    """
+    flat = cmds.xform(mesh + ".vtx[*]", query=True, worldSpace=True, translation=True)
+    changed = 0
+    for i, point in enumerate(zip(flat[0::3], flat[1::3], flat[2::3])):
+        parts = share(point)
+        if not parts:
             continue
         vertex = "{}.vtx[{}]".format(mesh, i)
         held = cmds.skinPercent(skin, vertex, query=True, transform=donor)
         if held < 1e-4:
             continue
-        values = [(donor, 0.0)]
-        values += [(j, held * s) for j, s in weights.split(point, bones).items()]
-        cmds.skinPercent(skin, vertex, transformValue=values, normalize=False)
+        # The donor may keep a part, so it starts at zero and can be overwritten.
+        values = {donor: 0.0}
+        values.update((joint, held * part) for joint, part in parts.items())
+        cmds.skinPercent(
+            skin, vertex, transformValue=list(values.items()), normalize=False
+        )
         changed += 1
     return changed
 

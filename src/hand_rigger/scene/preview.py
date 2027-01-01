@@ -37,6 +37,11 @@ class Preview(object):
                 parent = group
                 for joint in plan.arm + [plan.palm]:
                     parent = self._joint(joint, parent, plan, _FK_COLOR)
+                    if joint is plan.palm:
+                        break
+                    elbow = parent
+                for joint in plan.twists:
+                    self._joint(joint, elbow, plan, _FK_COLOR)
                 palm = parent
                 for digit in plan.digits:
                     parent = palm

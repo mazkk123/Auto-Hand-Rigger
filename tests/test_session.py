@@ -1,6 +1,12 @@
+import math
+
 import pytest
 
+import fake_maya
+
 from hand import DIGITS
+from hand_rigger.core import plan as planning
+from hand_rigger.core.spec import HandSpec
 from hand_rigger.errors import HandRiggerError
 from hand_rigger.scene import builder, skin, tools
 from hand_rigger.session import DONE, PLACE, RIG, SETUP, Session
@@ -367,7 +373,7 @@ def test_name_clash_is_caught_before_anything_changes(hand):
 
 
 def test_failed_build_is_rolled_back(hand, monkeypatch):
-    def explode(*_):
+    def explode(*_, **__):
         raise RuntimeError("skin failed")
 
     monkeypatch.setattr(skin, "bind", explode)
@@ -424,3 +430,89 @@ def test_going_back_to_change_digits_keeps_guides(hand):
     session.primary()
     assert session.target == "extra.base"
     assert hand.scene.find("L_claw_guides")
+
+
+def rotation(axis, degrees):
+    """A row-major 4x4 rotation about X, Y or Z."""
+    c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    a, b = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}[axis]
+    m = list(fake_maya.IDENTITY)
+    m[a * 4 + a] = m[b * 4 + b] = c
+    m[a * 4 + b], m[b * 4 + a] = s, -s
+    return m
+
+
+def test_twist_joints_hang_from_the_elbow(hand):
+    session = hand.build(arm="forearm", center=False)
+    assert session.step == DONE and hand.scene.plugins == ["quatNodes"]
+    wrist = hand.scene.positions("L_hand_palm_jnt")
+    elbow = hand.scene.positions("L_hand_elbow_jnt")
+    for i in (1, 2, 3):
+        name = "L_hand_elbow_twist_0{}_jnt".format(i)
+        node = hand.scene.get(name)
+        assert node.parent.name == "L_hand_elbow_jnt"
+        x = elbow[0] + (wrist[0] - elbow[0]) * i / 3
+        assert hand.scene.positions(name)[0] == pytest.approx(x)
+        share = "L_hand_elbow_twist_0{}_share".format(i)
+        assert hand.scene.get(share).attrs["input2X"] == pytest.approx(i / 3)
+
+
+@pytest.mark.parametrize("bend", [0, 40, -70])
+def test_twist_reads_roll_but_not_bend(hand, bend):
+    """Work the node network out by hand for a wrist that bends and rolls.
+
+    The bend is square to the forearm, so that it holds no roll of its own.
+    """
+    hand.build(arm="forearm")
+    scene = hand.scene
+    change = scene.get("L_hand_elbow_twist_change")
+    rest_inverse = list(change.attrs["matrixIn[0]"])
+    assert scene.connections[(change, "matrixIn[1]")][0].name == "L_hand_palm_jnt"
+    rest = scene.get("L_hand_palm_jnt").local
+    pose = fake_maya.multiply(
+        fake_maya.multiply(rest, rotation("z", bend)), rotation("x", 50)
+    )
+    m = fake_maya.multiply(rest_inverse, pose)
+    w = math.sqrt(max(1 + m[0] + m[5] + m[10], 0)) / 2
+    x = (m[6] - m[9]) / (4 * w)
+    assert math.degrees(2 * math.atan2(x, w)) == pytest.approx(50)
+
+
+def test_forearm_weight_is_spread_along_the_twist_joints(hand):
+    hand.build(arm="forearm")
+    scene = hand.scene
+    data = scene.skins["skinCluster1"]
+    assert len(data["joints"]) == 20  # elbow, palm, 15 finger bones, 3 twists
+    # The fake does not compute weights, so give the forearm some and spread it.
+    points = scene.get("hand_geoShape").points
+    points[0], points[1] = (-5.0, 0.2, 0.0), (-12.0, 0.2, 0.0)
+    elbow = scene.path(scene.get("L_hand_elbow_jnt"))
+    vertices = ["{}.vtx[{}]".format(hand.mesh, i) for i in (0, 1)]
+    data["weights"] = {vertex: {elbow: 0.6, "other": 0.4} for vertex in vertices}
+
+    class Maker(object):
+        pass
+
+    spec = HandSpec(arm="forearm", center=False)
+    Maker.plan = planning.make_plan(
+        spec, (0, 0, 0), {k: list(p) for k, p in DIGITS.items()}, None, [(-10, 0, 0)]
+    )
+    Maker.joint_name = staticmethod(lambda j: Maker.plan.name(j.part, "jnt"))
+    assert skin.spread_twist(hand.mesh, "skinCluster1", Maker) == 1
+    halfway, behind = (data["weights"][vertex] for vertex in vertices)
+    assert sum(halfway.values()) == pytest.approx(1)
+    assert halfway["other"] == 0.4 and halfway[elbow] == 0
+    spread = {k.split("|")[-1]: round(w, 3) for k, w in halfway.items() if w}
+    assert spread == {
+        "other": 0.4,
+        "L_hand_elbow_twist_01_jnt": 0.3,
+        "L_hand_elbow_twist_02_jnt": 0.3,
+    }
+    assert behind == {elbow: 0.6, "other": 0.4}
+
+
+@pytest.mark.parametrize("options", [{"twists": 0, "arm": "arm"}, {"arm": "hand"}])
+def test_twists_are_optional(hand, options):
+    hand.build(**options)
+    assert not [n for n in hand.scene.nodes if "twist" in n.name.lower()]
+    assert not hand.scene.plugins

@@ -14,7 +14,7 @@ from .naming import make_name
 from .spec import ELBOW, PALM, RIGHT, SHOULDER, other_side
 from ..errors import HandRiggerError
 
-SEGMENT, METACARPAL, TIP = "segment", "metacarpal", "tip"
+SEGMENT, METACARPAL, TIP, TWIST = "segment", "metacarpal", "tip", "twist"
 
 PHALANX_RATIO = 0.75  # each finger bone is about 3/4 the length of the last
 METACARPAL_POSITION = 0.3  # fraction of the way from palm to knuckle
@@ -51,11 +51,14 @@ class DigitPlan(object):
 
 
 class HandPlan(object):
-    def __init__(self, template, side, rig, palm, digits, size, arm=(), arm_ik=False):
+    def __init__(self, template, side, rig, palm, digits, size, arm=(), arm_ik=False, twists=()):
         self.template = template
         self.side = side
         self.rig = rig
         self.arm_ik = arm_ik
+        # Side joints of the elbow, evenly spaced. The last is at the wrist and
+        # takes all of its roll but none of its bend.
+        self.twists = list(twists)
         self.arm = list(arm)  # shoulder then elbow, as far as they were asked for
         self.palm = palm
         self.digits = digits
@@ -73,7 +76,9 @@ class HandPlan(object):
         return self.name("", "rig")
 
     def joints(self):
-        return self.arm + [self.palm] + [j for d in self.digits for j in d.joints]
+        return self.arm + [self.palm] + [
+            j for d in self.digits for j in d.joints
+        ] + self.twists
 
 
 def joint_fractions(count):
@@ -160,6 +165,20 @@ def _plan_arm(arm_points, palm, hand_aim, up, side, radius):
     return [
         JointPlan(name, SEGMENT, v.matrix(v.basis(v.sub(b, a), back), a), radius)
         for name, a, b in zip(names, points, points[1:])
+    ]
+
+
+def _plan_twists(elbow, palm, count):
+    return [
+        JointPlan(
+            "{}_twist_{:02d}".format(elbow.part, i),
+            TWIST,
+            elbow.matrix[:12]
+            + tuple(v.lerp(elbow.position, palm.position, i / float(count)))
+            + (1.0,),
+            elbow.radius,
+        )
+        for i in range(1, count + 1)
     ]
 
 
@@ -269,6 +288,7 @@ def make_plan(spec, palm, digit_points, probe=None, arm_points=()):
         size,
         arm,
         spec.controls and spec.ik and len(arm) == 2,
+        _plan_twists(arm[-1], palm_joint, spec.twists) if arm else (),
     )
 
 
@@ -299,6 +319,7 @@ def mirror_plan(plan):
         plan.size,
         [flip(j) for j in plan.arm],
         plan.arm_ik,
+        [flip(j) for j in plan.twists],
     )
 
 

@@ -8,6 +8,7 @@ from . import naming
 LEFT, RIGHT, CENTER = "L", "R", "C"
 MIN_JOINTS, MAX_JOINTS = 2, 10
 MAX_DIGITS = 20
+MAX_TWISTS = 5
 AUTO_IK_JOINTS = range(3, 6)
 
 HAND, FOREARM, ARM = "hand", "forearm", "arm"
@@ -75,12 +76,13 @@ class HandSpec(object):
     }
 
     def __init__(self, name="hand", side=LEFT, digits=None, attach_to="", arm=HAND,
-                 naming_template=naming.DEFAULT, **options):
+                 naming_template=naming.DEFAULT, twists=3, **options):
         self.name = name
         self.side = side
         self.digits = digits or [DigitSpec(n) for n in PRESETS[0][1]]
         self.attach_to = attach_to
         self.arm = arm
+        self.twists = twists  # along the forearm, when there is one
         self.naming_template = naming_template
         for key, default in self.OPTIONS.items():
             setattr(self, key, bool(options.get(key, default)))
@@ -113,6 +115,7 @@ class HandSpec(object):
             side=self.side,
             attach_to=self.attach_to,
             arm=self.arm,
+            twists=self.twists,
             naming_template=self.naming_template,
             digits=[[d.name, d.joints, d.ik] for d in self.digits],
         )

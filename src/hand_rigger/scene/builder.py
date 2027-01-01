@@ -21,6 +21,11 @@ _MARK = "handRiggerRig"
 _SKELETON = "handRiggerSkeleton"
 _TOP = "handRiggerTopJoint"
 _UTILITIES = "handRiggerUtilities"
+_TWIST_NODES = {
+    "decomposeMatrix": "matrixNodes",
+    "quatNormalize": "quatNodes",
+    "quatToEuler": "quatNodes",
+}
 _COLORS = {LEFT: 6, RIGHT: 13}  # blue, red
 _IK_COLOR = 18
 CURL = 9.0  # degrees per joint for each unit of curl, so 10 is a full fist
@@ -109,6 +114,23 @@ def shared_root(plan):
     return root
 
 
+def prepare(plans):
+    """Load the plug-ins that twist joints need. They ship with Maya."""
+    if not any(plan.twists for plan in plans):
+        return
+    for plugin in sorted(set(_TWIST_NODES.values())):
+        needed = [n for n, p in _TWIST_NODES.items() if p == plugin]
+        if set(needed) <= set(cmds.allNodeTypes()):
+            continue  # part of Maya itself in some versions
+        try:
+            cmds.loadPlugin(plugin, quiet=True)
+        except RuntimeError:
+            raise HandRiggerError(
+                "Twist joints need Maya's {} plug-in, which could not be loaded. "
+                "Set the twist joints to 0 to build without it.".format(plugin)
+            )
+
+
 def remove_rig(root):
     """Delete one rig, detaching it cleanly from any skin first."""
     top = _top_joint(root)
@@ -137,6 +159,7 @@ class HandBuilder(object):
         self.plan = plan
         self.controls = controls
         self.bind_joints = []
+        self.twist_joints = []
         self._parent = parent
         self._root = None
         self._utility_count = 0
@@ -154,6 +177,9 @@ class HandBuilder(object):
             arm.append(parent)
         palm = self._joint(plan.palm, parent)
         cmds.connectAttr((arm + [palm])[0] + ".message", root + "." + _TOP)
+        self.twist_joints = [self._joint(j, arm[-1]) for j in plan.twists]
+        if self.twist_joints:
+            self._connect_twists(palm)
         chains = []
         for digit in plan.digits:
             chain, parent = [], palm
@@ -180,6 +206,8 @@ class HandBuilder(object):
         for joint in plan.arm + [plan.palm]:
             expected[self.joint_name(joint)] = above
             above = self.joint_name(joint)
+        for joint in plan.twists:
+            expected[self.joint_name(joint)] = self.joint_name(plan.arm[-1])
         for digit in plan.digits:
             parent = above
             for joint in digit.joints:
@@ -275,6 +303,32 @@ class HandBuilder(object):
             keyable=True,
         )
         return "{}.{}".format(node, name)
+
+    def _connect_twists(self, palm):
+        """Turn the twist joints by a growing share of the palm's roll.
+
+        They read the palm joint rather than a control, so FK, IK and hand-keyed
+        joints all work. Only the roll about the forearm is used, which leaves
+        bending the wrist without any effect on them.
+        """
+        change = self._utility("multMatrix", "elbow_twist", "change")
+        rest = cmds.getAttr(palm + ".inverseMatrix")
+        cmds.setAttr(change + ".matrixIn[0]", *rest, type="matrix")
+        cmds.connectAttr(palm + ".matrix", change + ".matrixIn[1]")
+        turn = self._utility("decomposeMatrix", "elbow_twist", "turn")
+        cmds.connectAttr(change + ".matrixSum", turn + ".inputMatrix")
+        # Keeping only X and W of a quaternion leaves its rotation about X.
+        roll = self._utility("quatNormalize", "elbow_twist", "roll")
+        angle = self._utility("quatToEuler", "elbow_twist", "angle")
+        for axis in "XW":
+            cmds.connectAttr(turn + ".outputQuat" + axis, roll + ".inputQuat" + axis)
+            cmds.connectAttr(roll + ".outputQuat" + axis, angle + ".inputQuat" + axis)
+        count = len(self.twist_joints)
+        for i, (joint, node) in enumerate(zip(self.plan.twists, self.twist_joints), 1):
+            share = self._utility("multiplyDivide", joint.part, "share")
+            cmds.connectAttr(angle + ".outputRotateX", share + ".input1X")
+            cmds.setAttr(share + ".input2X", i / float(count))
+            cmds.connectAttr(share + ".outputX", node + ".rotateX")
 
     # Controls
 

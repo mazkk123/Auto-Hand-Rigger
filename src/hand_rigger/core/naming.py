@@ -42,6 +42,7 @@ def make_name(template, side, rig, part, kind):
     if template == UNREAL:
         side = side.lower()
         part = _UNREAL_PARTS.get(part, part).replace("_meta", "_metacarpal")
+        part = part.replace("elbow_twist", "lowerarm_twist")
         pieces = [part or rig, "" if kind == "jnt" else kind, side]
         text = "_".join(pieces)
     else:

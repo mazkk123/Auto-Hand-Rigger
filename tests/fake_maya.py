@@ -67,6 +67,7 @@ class Scene(object):
         self.symmetry, self.contexts = 0, set()
         self.undo_stack, self.open_chunk = [], None
         self.skins = {}
+        self.plugins = []
         self.recording, self.xray = True, False
         self.masks = {
             "polymeshVertex": True,
@@ -286,7 +287,15 @@ class Commands(object):
                     return child, attribute
         return node, attribute
 
+    def allNodeTypes(self):
+        return ["decomposeMatrix"]
+
+    def loadPlugin(self, name, quiet=False):
+        self.s.plugins.append(name)
+
     def getAttr(self, plug):
+        if plug.endswith(".inverseMatrix"):
+            return invert(self.s.get(plug).local)
         node, attribute = self._owner(plug)
         return node.attrs[attribute]
 

@@ -11,6 +11,7 @@ from ..core.spec import (
     HAND,
     LEFT,
     MAX_JOINTS,
+    MAX_TWISTS,
     MIN_JOINTS,
     PRESETS,
     RIGHT,
@@ -252,6 +253,12 @@ class Panel(QtWidgets.QWidget):
         self._count_boxes = {}
         self._ik_boxes = {}
         layout.addLayout(self._counts)
+        self._twists = QtWidgets.QSpinBox()
+        self._twists.setRange(0, MAX_TWISTS)
+        self._twists.setPrefix("Forearm twist joints  ")
+        self._twists.setToolTip("Spread the wrist's roll along the forearm")
+        self._twists.valueChanged.connect(self._twists_changed)
+        layout.addWidget(self._twists)
         self._options = {}
         for name, text, tip in OPTIONS:
             box = QtWidgets.QCheckBox(text)
@@ -323,6 +330,11 @@ class Panel(QtWidgets.QWidget):
             setattr(self.session.spec, name, on)
             self._run(self.session.save_options)
 
+    def _twists_changed(self, count):
+        if not self._loading:
+            self.session.spec.twists = count
+            self._run(self.session.save_options)
+
     def _count_changed(self, name, count):
         self.session.spec.digit(name).joints = count
         self._run(self.session.save_options)
@@ -379,6 +391,7 @@ class Panel(QtWidgets.QWidget):
         )
         self._digits.setText(", ".join(names))
         self._name.setText(spec.name)
+        self._twists.setValue(spec.twists)
         templates = [template for template, _ in CONVENTIONS]
         known = spec.naming_template in templates
         self._convention.setCurrentIndex(
@@ -446,6 +459,7 @@ class Panel(QtWidgets.QWidget):
         elif session.step == PLACE:
             self._refresh_map()
         elif session.step == RIG:
+            self._twists.setVisible(spec.arm != HAND)
             self._loading = True
             self._fist.setValue(int(round(session.fist * 10)))
             self._loading = False

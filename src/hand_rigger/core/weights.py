@@ -41,3 +41,13 @@ def split(point, bones, most=3):
     shares = {bone.joint: (floor / max(gap, floor)) ** 4 for gap, _, bone in near}
     total = sum(shares.values())
     return {joint: share / total for joint, share in shares.items()}
+
+
+def split_twist(fraction, joints):
+    """Share one unit of forearm weight by position along the bone.
+
+    ``joints`` are the elbow and then its twist joints, evenly spaced from 0 to 1.
+    """
+    at = min(max(fraction, 0.0), 1.0) * (len(joints) - 1)
+    i = min(int(at), len(joints) - 2)
+    return {joints[i]: 1.0 - (at - i), joints[i + 1]: at - i}

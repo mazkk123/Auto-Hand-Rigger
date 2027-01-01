@@ -507,6 +507,7 @@ class Session(object):
         old = [r for r in self._old_roots(plans) if builder.is_rig(r)]
         anchors, warnings = self._anchors(plans, old)
         builder.check_names(plans, anchors, old)
+        builder.prepare(plans)
 
         with undo_chunk("Build hand rig", rollback=True):
             for root in old:
@@ -541,14 +542,27 @@ class Session(object):
                         maker.plan.label
                     )
                 )
+        if not covered:
+            return messages
         joints = [j for maker, _ in covered for j in maker.bind_joints]
+        twists = [j for maker, _ in covered for j in maker.twist_joints]
         existing = skin.skin_of(mesh)
-        if not joints:
-            return messages
-        if not existing:
-            skin.bind(mesh, joints)
-            return messages
-        skin.extend(existing, joints)
+        if existing:
+            skin.extend(existing, joints + twists)
+            messages += self._share_weights(mesh, existing, covered)
+        else:
+            # Spreading the forearm can add one influence, so leave room for it.
+            skin.bind(mesh, joints, most=3 if twists else 4)
+            skin.extend(skin.skin_of(mesh), twists)
+        for maker, _ in covered:
+            if maker.twist_joints:
+                skin.spread_twist(mesh, skin.skin_of(mesh), maker)
+        return messages
+
+    @staticmethod
+    def _share_weights(mesh, existing, covered):
+        """Give new joints on a skinned mesh the weight of their parent joint."""
+        messages = []
         for maker, anchor in covered:
             if anchor and skin.is_influence(existing, anchor):
                 count = skin.take_over(mesh, existing, anchor, maker)

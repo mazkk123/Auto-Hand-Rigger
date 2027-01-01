@@ -48,6 +48,8 @@ options, and removes a whole build in one go.
 - **IK switches** blend a digit from FK to IK. The tool picks them for digits with
   3 to 5 joints; tick or untick any digit to override it. Two joints cannot use
   IK. A full arm also gets one, on the settings control at the shoulder.
+- **Forearm twist joints**, 0 to 5, appear when you include a forearm or arm. They
+  spread the wrist's roll along the forearm so the skin does not pinch.
 - **Center joints inside the mesh** moves joints from the skin to the middle of it.
 - **Metacarpal joints** add one joint in the palm for each finger.
 - **Animation controls** add FK controls. The palm control has wrist bend, side
@@ -65,6 +67,7 @@ its controls.
     hand_root_jnt              shared by the left and right hand
       L_hand_shoulder_jnt      full arm only
         L_hand_elbow_jnt       forearm or full arm
+          L_hand_elbow_twist_01_jnt ... 03
           L_hand_palm_jnt      the wrist
             L_hand_index_01_jnt ... L_hand_index_04_jnt
 
